@@ -13,14 +13,14 @@ library(httr2)
 library(jsonlite)
 library(lubridate)
 
-usuario <- "TU_USUARIO"   # <- PENDIENTE: poner el usuario de Lichess de Ricardo
+usuario <- "ahumada-oliva"   # <- cambia esto para analizar otra cuenta
 
 max_partidas <- 3000
 refrescar    <- FALSE     # TRUE = volver a descargar aunque exista caché
 zona_horaria <- "America/Santiago"
 
-if (usuario == "TU_USUARIO") {
-  stop("Edita `usuario` al inicio del script con tu nombre de usuario de Lichess.")
+if (!nzchar(usuario)) {
+  stop("Define `usuario` al inicio del script con un nombre de usuario de Lichess.")
 }
 
 dir.create("datos",  showWarnings = FALSE)

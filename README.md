@@ -12,13 +12,13 @@ install.packages(c("tidyverse", "httr2", "jsonlite"))
 
 ## Cómo usarlo
 
-1. Abre `analisis_lichess.R` y cambia la línea
+1. El script viene configurado para mi cuenta:
 
    ```r
-   usuario <- "TU_USUARIO"
+   usuario <- "ahumada-oliva"
    ```
 
-   por tu nombre de usuario de Lichess. Si lo dejas así, el script se detiene con un aviso.
+   Para analizar otra cuenta, cambia esa línea al inicio de `analisis_lichess.R`.
 
 2. **(Opcional) Token para descargar más rápido.** Sin token Lichess entrega ~20 partidas/seg (3000 partidas ≈ 2–3 min). Crea un token personal en <https://lichess.org/account/oauth/token> (no necesita ningún permiso) y defínelo como variable de entorno antes de abrir R:
 
