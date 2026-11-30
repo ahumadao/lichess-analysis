@@ -18,6 +18,7 @@ usuario <- "ahumada-oliva"   # <- cambia esto para analizar otra cuenta
 max_partidas <- 3000
 refrescar    <- FALSE     # TRUE = volver a descargar aunque exista caché
 zona_horaria <- "America/Santiago"
+min_partidas_apertura <- 5   # mínimo de partidas por apertura y color para incluirla
 
 if (!nzchar(usuario)) {
   stop("Define `usuario` al inicio del script con un nombre de usuario de Lichess.")
@@ -146,7 +147,7 @@ por_apertura <- partidas %>%
   filter(!is.na(familia)) %>%
   group_by(color, familia) %>%
   resumir() %>%
-  filter(n >= 15) %>%
+  filter(n >= min_partidas_apertura) %>%
   arrange(sobre_esp)
 
 por_ritmo <- partidas %>%
@@ -186,25 +187,31 @@ print(tilt)
 # fct_reorder global, una apertura jugada con ambos colores quedaba con un
 # único orden compartido y las barras no salían ordenadas en cada panel.
 
-grafico <- por_apertura %>%
-  mutate(eje = fct_reorder(paste(familia, color, sep = "___"), sobre_esp)) %>%
-  ggplot(aes(x = sobre_esp, y = eje, fill = sobre_esp > 0)) +
-  geom_col() +
-  geom_text(aes(label = paste0("n=", n),
-                hjust = if_else(sobre_esp > 0, -0.1, 1.1)),
-            size = 3) +
-  facet_wrap(~ color, scales = "free_y") +
-  scale_y_discrete(labels = ~ str_remove(.x, "___.*$")) +
-  scale_fill_manual(values = c(`TRUE` = "#2a9d8f", `FALSE` = "#e76f51"), guide = "none") +
-  scale_x_continuous(labels = scales::percent, expand = expansion(mult = 0.2)) +
-  labs(
-    x = "Puntos sobre lo esperado por ELO",
-    y = NULL,
-    title = "Rendimiento por apertura (mín. 15 partidas)"
-  ) +
-  theme_minimal()
+if (nrow(por_apertura) == 0) {
+  message("Ninguna apertura tiene al menos ", min_partidas_apertura,
+          " partidas con un mismo color: no se genera el gráfico. ",
+          "Baja `min_partidas_apertura` o descarga más partidas.")
+} else {
+  grafico <- por_apertura %>%
+    mutate(eje = fct_reorder(paste(familia, color, sep = "___"), sobre_esp)) %>%
+    ggplot(aes(x = sobre_esp, y = eje, fill = sobre_esp > 0)) +
+    geom_col() +
+    geom_text(aes(label = paste0("n=", n),
+                  hjust = if_else(sobre_esp > 0, -0.1, 1.1)),
+              size = 3) +
+    facet_wrap(~ color, scales = "free_y") +
+    scale_y_discrete(labels = ~ str_remove(.x, "___.*$")) +
+    scale_fill_manual(values = c(`TRUE` = "#2a9d8f", `FALSE` = "#e76f51"), guide = "none") +
+    scale_x_continuous(labels = scales::percent, expand = expansion(mult = 0.2)) +
+    labs(
+      x = "Puntos sobre lo esperado por ELO",
+      y = NULL,
+      title = paste0("Rendimiento por apertura (mín. ", min_partidas_apertura, " partidas)")
+    ) +
+    theme_minimal()
 
-print(grafico)
-ggsave(file.path("salida", "rendimiento_por_apertura.png"), grafico,
-       width = 11, height = 7, dpi = 150, bg = "white")
-message("Gráfico guardado en salida/rendimiento_por_apertura.png")
+  print(grafico)
+  ggsave(file.path("salida", "rendimiento_por_apertura.png"), grafico,
+         width = 11, height = 7, dpi = 150, bg = "white")
+  message("Gráfico guardado en salida/rendimiento_por_apertura.png")
+}

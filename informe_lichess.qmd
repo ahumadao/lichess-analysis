@@ -1,0 +1,1199 @@
+---
+title: "Informe de ajedrez en Lichess"
+date: today
+date-format: "D [de] MMMM [de] YYYY"
+lang: es
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-location: left
+    toc-title: "Contenido"
+    theme: cosmo
+    fig-width: 9
+    fig-height: 4.5
+    fig-dpi: 150
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: configuracion
+# Para generar el informe:  quarto render informe_lichess.qmd
+library(tidyverse)
+library(httr2)
+library(jsonlite)
+library(lubridate)
+library(scales)
+library(knitr)
+
+usuario               <- "ahumada-oliva"
+max_partidas          <- 3000
+partidas_para_claude  <- 200   # partidas más recientes en el PGN liviano para Claude
+# se vuelve a descargar si la caché tiene más de N días (en GitHub Actions es 0)
+dias_cache            <- as.numeric(Sys.getenv("LICHESS_CACHE_DIAS", "1"))
+motor_max_nuevas      <- as.integer(Sys.getenv("MOTOR_MAX_NUEVAS", "300"))  # partidas por ejecución
+motor_profundidad     <- 12     # profundidad de Stockfish (motor.py)
+zona_horaria          <- "America/Santiago"
+min_partidas_apertura <- 5      # mínimo por apertura y color
+pausa_sesion_min      <- 30     # minutos sin jugar que separan una sesión de otra
+apuro_seg             <- 30     # segundos en el reloj que cuentan como "apuro de tiempo"
+ventaja_ganada        <- 300    # centipeones (+3) para considerar una partida "ganada"
+
+col_yo    <- "#2a9d8f"
+col_rival <- "#9aa5b1"
+col_malo  <- "#e76f51"
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(), legend.position = "top"))
+
+pct       <- label_percent(accuracy = 1)
+pct_signo <- label_percent(accuracy = 0.1, style_positive = "plus")
+```
+
+```{r}
+#| label: descarga
+dir.create("datos", showWarnings = FALSE)
+archivo_cache <- file.path("datos", paste0("partidas_completas_", str_to_lower(usuario), ".rds"))
+
+descargar_partidas <- function(usuario, max_partidas) {
+  req <- request("https://lichess.org/api/games/user") %>%
+    req_url_path_append(usuario) %>%
+    req_url_query(
+      max      = max_partidas,
+      rated    = "true",
+      opening  = "true",
+      moves    = "true",
+      clocks   = "true",   # tiempo restante tras cada jugada
+      evals    = "true",   # evaluación del motor (solo partidas analizadas)
+      accuracy = "true",   # precisión por jugador y fase
+      division = "true",   # jugada en que empieza el medio juego y el final
+      pgnInJson = "true",  # PGN completo de cada partida (campo `pgn`)
+      tags      = "true",
+      literate  = "true"   # comentarios tipo "Blunder. Best move was..." en el PGN
+    ) %>%
+    req_headers(Accept = "application/x-ndjson") %>%
+    req_user_agent("lichess-analysis (R script personal)") %>%
+    req_retry(
+      max_tries    = 3,
+      is_transient = function(resp) resp_status(resp) == 429,
+      after        = function(resp) 60
+    ) %>%
+    req_timeout(900)
+
+  token <- Sys.getenv("LICHESS_TOKEN")
+  if (nzchar(token)) req <- req_auth_bearer_token(req, token)
+
+  req %>%
+    req_perform() %>%
+    resp_body_string() %>%
+    str_split("\n") %>%
+    pluck(1) %>%
+    purrr::discard(~ .x == "") %>%   # scales también exporta discard()
+    map(~ fromJSON(.x, simplifyVector = FALSE))
+}
+
+cache_vieja <- !file.exists(archivo_cache) ||
+  difftime(Sys.time(), file.mtime(archivo_cache), units = "days") > dias_cache
+
+partidas_raw <- if (cache_vieja) list() else read_rds(archivo_cache)
+# Las cachés anteriores no traían el PGN: en ese caso se vuelve a descargar.
+if (cache_vieja || is.null(pluck(partidas_raw, 1, "pgn"))) {
+  partidas_raw <- descargar_partidas(usuario, max_partidas)
+  if (length(partidas_raw) > 0) write_rds(partidas_raw, archivo_cache)
+}
+
+if (length(partidas_raw) == 0) stop("No se encontraron partidas rated para '", usuario, "'.")
+```
+
+```{r}
+#| label: pgn-txt
+# Dos archivos de texto con los PGN (las partidas vienen de la más reciente a la
+# más antigua):
+#  - completo: todas las partidas con relojes, evaluaciones y comentarios.
+#  - liviano:  las `partidas_para_claude` más recientes, solo encabezados y
+#    jugadas, para que quepa en la ventana de contexto de Claude.
+# Se guardan en salida/ y además se incrustan en el HTML como enlaces de descarga.
+dir.create("salida", showWarnings = FALSE)
+pgns <- map_chr(partidas_raw, ~ pluck(.x, "pgn", .default = "")) %>%
+  str_trim() %>%
+  keep(nzchar)
+
+# Quita las variantes "(...)" que sugiere el motor, de adentro hacia afuera.
+quitar_variantes <- function(x) {
+  repeat {
+    y <- str_remove_all(x, "\\s*\\([^()]*\\)")
+    if (identical(y, x)) return(y)
+    x <- y
+  }
+}
+
+# Se mantienen los signos ?, ?! y ?? que marcan errores en partidas analizadas.
+pgn_liviano <- head(pgns, partidas_para_claude) %>%
+  str_remove_all("\\s*\\{[^}]*\\}") %>%           # comentarios: relojes, evals, anotaciones
+  quitar_variantes() %>%
+  str_remove_all("\\s\\d+\\.\\.\\.(?=\\s)") %>%    # "12..." repetido tras cada comentario
+  str_remove_all("\\[(UTCDate|UTCTime|Annotator|Round|GameId)[^\\]]*\\]\\n")
+
+archivo_pgn_completo <- file.path("salida", paste0("pgn_completo_", str_to_lower(usuario), ".txt"))
+archivo_pgn_liviano  <- file.path("salida", paste0("pgn_para_claude_", str_to_lower(usuario), ".txt"))
+write_lines(paste0(pgns, "\n"), archivo_pgn_completo)
+write_lines(paste0(pgn_liviano, "\n"), archivo_pgn_liviano)
+
+enlace_txt <- function(archivo, texto) {
+  datos <- jsonlite::base64_enc(read_file_raw(archivo)) %>% str_remove_all("\\n")
+  sprintf('<a class="btn btn-primary btn-sm me-2 mb-2" download="%s" href="data:text/plain;charset=utf-8;base64,%s">%s</a>',
+          basename(archivo), datos, texto)
+}
+tam_mb <- function(archivo) sprintf("%.1f MB", file.size(archivo) / 1e6)
+```
+
+```{r}
+#| label: motor
+# Análisis propio con Stockfish (motor.py) de TODAS las partidas, no solo las que
+# tienen análisis en Lichess. Necesita Python con `chess` y Stockfish (en el PATH
+# o en STOCKFISH_PATH); si no están, se usa lo que haya en la caché y nada más.
+# En GitHub Actions se instalan solos. Los resultados se acumulan en el CSV.
+archivo_motor <- file.path("datos", paste0("motor_", str_to_lower(usuario), ".csv"))
+python <- Sys.getenv("PYTHON")
+if (!nzchar(python)) python <- c(Sys.which("python3"), Sys.which("python")) %>% keep(nzchar) %>% first()
+hay_stockfish <- nzchar(Sys.getenv("STOCKFISH_PATH")) || nzchar(Sys.which("stockfish"))
+if (!is.na(python) && hay_stockfish && file.exists("motor.py")) {
+  system2(python, c("motor.py", shQuote(archivo_pgn_completo), shQuote(archivo_motor),
+                    motor_max_nuevas, motor_profundidad))
+}
+motor_sf <- if (file.exists(archivo_motor)) {
+  read_csv(archivo_motor, na = "",
+           col_types = cols(id = "c", ply = "i", ev = "d", mate = "i",
+                            juicio = "c", mejor = "c", motivo = "c"))
+} else {
+  tibble(id = character(), ply = integer(), ev = double(), mate = integer(),
+         juicio = character(), mejor = character(), motivo = character())
+}
+```
+
+```{r}
+#| label: tabla-partidas
+g <- function(x, ..., d) pluck(x, ..., .default = d)
+
+partidas <- partidas_raw %>%
+  map(~ tibble(
+    id           = g(.x, "id", d = NA_character_),
+    variante     = g(.x, "variant", d = NA_character_),
+    ritmo        = g(.x, "speed", d = NA_character_),
+    inicio       = g(.x, "createdAt", d = NA_real_),
+    fin          = g(.x, "lastMoveAt", d = NA_real_),
+    estado       = g(.x, "status", d = NA_character_),
+    ganador      = g(.x, "winner", d = "empate"),
+    blancas      = g(.x, "players", "white", "user", "name", d = NA_character_),
+    negras       = g(.x, "players", "black", "user", "name", d = NA_character_),
+    elo_blancas  = g(.x, "players", "white", "rating", d = NA_integer_),
+    elo_negras   = g(.x, "players", "black", "rating", d = NA_integer_),
+    dif_blancas  = g(.x, "players", "white", "ratingDiff", d = NA_integer_),
+    dif_negras   = g(.x, "players", "black", "ratingDiff", d = NA_integer_),
+    prov_blancas = g(.x, "players", "white", "provisional", d = FALSE),
+    prov_negras  = g(.x, "players", "black", "provisional", d = FALSE),
+    prec_blancas = g(.x, "players", "white", "analysis", "accuracy", d = NA_integer_),
+    prec_negras  = g(.x, "players", "black", "analysis", "accuracy", d = NA_integer_),
+    fases_blancas = list(g(.x, "players", "white", "analysis", "phases", d = NULL)),
+    fases_negras  = list(g(.x, "players", "black", "analysis", "phases", d = NULL)),
+    eco          = g(.x, "opening", "eco", d = NA_character_),
+    apertura     = g(.x, "opening", "name", d = NA_character_),
+    reloj_ini    = g(.x, "clock", "initial", d = NA_integer_),
+    reloj_inc    = g(.x, "clock", "increment", d = NA_integer_),
+    jugadas      = g(.x, "moves", d = ""),
+    medio        = g(.x, "division", "middle", d = NA_integer_),
+    final        = g(.x, "division", "end", d = NA_integer_),
+    relojes      = list(as.numeric(unlist(g(.x, "clocks", d = list())))),
+    analisis     = list(g(.x, "analysis", d = list()))
+  )) %>%
+  list_rbind() %>%
+  filter(variante == "standard") %>%
+  mutate(
+    inicio    = as_datetime(inicio / 1000, tz = zona_horaria),
+    fin       = as_datetime(fin / 1000, tz = zona_horaria),
+    color     = case_when(
+      str_to_lower(blancas) == str_to_lower(usuario) ~ "white",
+      str_to_lower(negras)  == str_to_lower(usuario) ~ "black",
+      TRUE                                           ~ NA_character_
+    ),
+    color_es  = if_else(color == "white", "Blancas", "Negras"),
+    rival     = coalesce(if_else(color == "white", negras, blancas), "(anónimo / IA)"),
+    mi_elo    = if_else(color == "white", elo_blancas, elo_negras),
+    elo_rival = if_else(color == "white", elo_negras, elo_blancas),
+    mi_dif    = if_else(color == "white", dif_blancas, dif_negras),
+    mi_prec   = if_else(color == "white", prec_blancas, prec_negras),
+    prec_rival = if_else(color == "white", prec_negras, prec_blancas),
+    mis_fases  = if_else(color == "white", fases_blancas, fases_negras),
+    fases_rival = if_else(color == "white", fases_negras, fases_blancas),
+    resultado = case_when(
+      ganador == "empate" ~ "empate",
+      ganador == color    ~ "victoria",
+      TRUE                ~ "derrota"
+    ),
+    puntos    = case_when(resultado == "victoria" ~ 1, resultado == "empate" ~ 0.5, TRUE ~ 0),
+    # Con ELO provisional (primeras partidas, empiezan en 1500) la predicción
+    # por ELO no vale: se deja en NA y no cuenta en las columnas "esperado".
+    provisional = prov_blancas | prov_negras,
+    esperado  = if_else(provisional, NA_real_, 1 / (1 + 10^((elo_rival - mi_elo) / 400))),
+    sobre_esp = puntos - esperado,
+    familia   = str_remove(apertura, ":.*$"),
+    hora      = hour(inicio),
+    medias_jugadas = if_else(jugadas == "", 0L, str_count(jugadas, " ") + 1L),
+    n_jugadas = ceiling(medias_jugadas / 2),
+    control   = if_else(is.na(reloj_ini), NA_character_,
+                        paste0(reloj_ini / 60, "+", reloj_inc)),
+    enlace    = paste0("[", id, "](https://lichess.org/", id,
+                       if_else(color == "black", "/black", ""), ")")
+  ) %>%
+  filter(!is.na(color), !is.na(mi_elo), !is.na(elo_rival)) %>%
+  arrange(inicio)
+
+# Una fila por jugada (media jugada) ------------------------------------------
+expandir <- function(p) {
+  if (p$jugadas == "") return(NULL)
+  san   <- str_split(p$jugadas, " ")[[1]]
+  ply   <- seq_along(san)
+  rel   <- p$relojes[[1]]
+  an    <- p$analisis[[1]]
+  reloj <- if (length(rel) >= length(san)) rel[ply] / 100 else rep(NA_real_, length(san))
+  # tiempo usado = reloj del mismo jugador en su jugada anterior - reloj ahora + incremento
+  previo <- c(rep(p$reloj_ini, 2), reloj)[ply]
+  info_an <- function(i, ...) if (i <= length(an)) pluck(an[[i]], ...) else NULL
+  tibble(
+    id     = p$id,
+    ply    = ply,
+    san    = san,
+    mueve  = if_else(ply %% 2 == 1, "white", "black"),
+    reloj  = reloj,
+    usado  = pmax(previo - reloj + p$reloj_inc, 0),
+    juicio = map_chr(ply, ~ info_an(.x, "judgment", "name") %||% NA_character_),
+    mejor_l = map_chr(ply, ~ info_an(.x, "judgment", "comment") %||% NA_character_) %>%
+      str_match("(\\S+) was best") %>% .[, 2],
+    ev     = map_dbl(ply, function(i) {
+      mate <- info_an(i, "mate")
+      if (!is.null(mate)) return(sign(mate) * 1000)
+      info_an(i, "eval") %||% NA_real_
+    }),
+    lichess = length(an) > 0
+  )
+}
+
+por_jugada <- partidas %>%
+  split(seq_len(nrow(.))) %>%
+  map(expandir) %>%
+  list_rbind() %>%
+  left_join(partidas %>% select(id, color, ritmo, control, resultado, estado, medio, final),
+            by = "id") %>%
+  # Se prefiere el análisis de Lichess (más profundo, y es el que ves al abrir la
+  # partida); para el resto se usa el de Stockfish local. Los tipos de error
+  # (`motivo`) salen siempre de Stockfish local.
+  left_join(motor_sf %>% select(id, ply, ev_sf = ev, juicio_sf = juicio, mejor_sf = mejor, motivo),
+            by = c("id", "ply")) %>%
+  group_by(id) %>%
+  mutate(con_sf = any(!is.na(ev_sf))) %>%
+  ungroup() %>%
+  mutate(
+    evaluada = lichess | con_sf,
+    ev       = if_else(lichess, ev, ev_sf),
+    juicio   = if_else(lichess, juicio, juicio_sf),
+    mejor    = if_else(lichess, coalesce(mejor_l, mejor_sf), mejor_sf)
+  ) %>%
+  mutate(
+    es_mia  = mueve == color,
+    quien   = factor(if_else(es_mia, "Tú", "Rival"), levels = c("Tú", "Rival")),
+    jugada  = ceiling(ply / 2),
+    fase    = case_when(
+      !is.na(final) & ply >= final ~ "Final",
+      !is.na(medio) & ply >= medio ~ "Medio juego",
+      TRUE                         ~ "Apertura"
+    ) %>% factor(levels = c("Apertura", "Medio juego", "Final")),
+    ev_mia  = if_else(color == "white", ev, -ev)
+  )
+
+# Utilidades --------------------------------------------------------------------
+resumir <- function(df) {
+  df %>% summarise(
+    n          = n(),
+    V          = sum(resultado == "victoria"),
+    E          = sum(resultado == "empate"),
+    D          = sum(resultado == "derrota"),
+    pct_puntos = mean(puntos),
+    esperado   = mean(esperado, na.rm = TRUE),
+    sobre_esp  = mean(sobre_esp, na.rm = TRUE),
+    .groups    = "drop"
+  )
+}
+
+mostrar <- function(df, ...) {
+  df %>%
+    mutate(across(any_of(c("pct_puntos", "esperado")), pct),
+           across(any_of("sobre_esp"), pct_signo)) %>%
+    rename(any_of(c(Partidas = "n", `% puntos` = "pct_puntos",
+                    `Esperado por ELO` = "esperado", `Sobre lo esperado` = "sobre_esp"))) %>%
+    kable(...)
+}
+
+traducir_estado <- c(
+  mate = "Jaque mate", resign = "Abandono", outoftime = "Tiempo",
+  timeout = "Desconexión", draw = "Tablas", stalemate = "Ahogado",
+  insufficientMaterialClaim = "Material insuficiente", noStart = "No empezó",
+  cheat = "Trampa", variantEnd = "Fin de variante"
+)
+
+n_total     <- nrow(partidas)
+n_evaluadas <- n_distinct(por_jugada$id[por_jugada$evaluada])
+n_prec      <- sum(!is.na(partidas$mi_prec))   # precisión: solo la calcula Lichess
+ids_motor   <- intersect(unique(motor_sf$id), partidas$id)
+n_motor     <- length(ids_motor)
+n_provisionales <- sum(partidas$provisional)
+
+# Sesiones: partidas seguidas con menos de `pausa_sesion_min` minutos de pausa.
+partidas <- partidas %>%
+  mutate(pausa  = as.numeric(difftime(inicio, lag(fin), units = "mins")),
+         sesion = cumsum(is.na(pausa) | pausa > pausa_sesion_min)) %>%
+  group_by(sesion) %>%
+  mutate(n_en_sesion = row_number(),
+         anterior    = lag(resultado)) %>%
+  ungroup()
+
+motivos_es <- c(
+  pieza_colgada = "Dejar una pieza colgando",
+  pieza_gratis  = "No capturar una pieza gratis",
+  cae_en_mate   = "Permitir un mate",
+  mate_no_visto = "No ver un mate propio",
+  otro          = "Otros errores"
+)
+wp <- function(cp) 2 / (1 + exp(-0.00368208 * cp)) - 1   # prob. de ganar (−1 a 1), como Lichess
+
+# "5... Nf6" a partir del número de media jugada
+jugada_txt <- function(ply, san) paste0(ceiling(ply / 2), if_else(ply %% 2 == 1, ". ", "... "), san)
+# "1. e4 e5 2. Nf3" a partir de un vector de jugadas en SAN
+numerar <- function(sans) {
+  if (length(sans) == 0) return("(posición inicial)")
+  i <- seq_along(sans)
+  paste(if_else(i %% 2 == 1, paste0((i + 1) / 2, ". ", sans), sans), collapse = " ")
+}
+enlace_ply <- function(id, color, ply, texto) {
+  paste0("[", texto, "](https://lichess.org/", id, if_else(color == "black", "/black", ""), "#", ply, ")")
+}
+```
+
+```{r}
+#| label: diagnostico
+# Reloj: solo el ritmo más jugado, para que los tiempos sean comparables.
+control_principal <- partidas %>% filter(!is.na(control)) %>% count(control, sort = TRUE) %>%
+  slice(1) %>% pull(control)
+n_control <- sum(partidas$control == control_principal, na.rm = TRUE)
+pj <- por_jugada %>% filter(control == control_principal, !is.na(reloj))
+apuro <- pj %>%
+  group_by(id, quien) %>%
+  summarise(llego = any(reloj < apuro_seg), .groups = "drop")
+pct_apuro_yo    <- mean(apuro$llego[apuro$quien == "Tú"])
+pct_apuro_rival <- mean(apuro$llego[apuro$quien == "Rival"])
+perdidas_tiempo <- partidas %>% filter(resultado == "derrota", estado == "outoftime")
+ganadas_tiempo  <- partidas %>% filter(resultado == "victoria", estado == "outoftime")
+n_derrotas      <- sum(partidas$resultado == "derrota")
+
+# Errores
+ev <- por_jugada %>% filter(evaluada)
+tipos <- por_jugada %>%
+  filter(id %in% ids_motor, !is.na(motivo)) %>%
+  count(quien, motivo, .drop = FALSE)
+cuantos <- function(m, q = "Tú") sum(tipos$n[tipos$motivo == m & tipos$quien == q])
+
+# Ventaja máxima y mínima en cada partida, desde tu lado
+extremos <- ev %>%
+  filter(!is.na(ev_mia)) %>%
+  group_by(id) %>%
+  summarise(max_v = max(ev_mia), min_v = min(ev_mia),
+            jugada_max = jugada[which.max(ev_mia)], .groups = "drop") %>%
+  inner_join(partidas, by = "id")
+con_ventaja <- extremos %>% filter(max_v >= ventaja_ganada)
+con_desventaja <- extremos %>% filter(min_v <= -ventaja_ganada)
+
+# Errores graves por fase (tuyos)
+graves_fase <- ev %>%
+  filter(es_mia) %>%
+  group_by(fase) %>%
+  summarise(jugadas = n(), tasa = 100 * sum(juicio == "Blunder", na.rm = TRUE) / jugadas,
+            .groups = "drop")
+
+# Cuánto pensaste antes de cada tipo de jugada (sin las 5 primeras jugadas)
+tiempo_juicio <- por_jugada %>%
+  filter(es_mia, evaluada, control == control_principal, jugada > 5, !is.na(usado)) %>%
+  mutate(tipo = case_when(juicio == "Blunder"    ~ "Error grave",
+                          juicio == "Mistake"    ~ "Error",
+                          juicio == "Inaccuracy" ~ "Imprecisión",
+                          TRUE                   ~ "Jugada normal") %>%
+           factor(levels = c("Jugada normal", "Imprecisión", "Error", "Error grave"))) %>%
+  group_by(tipo) %>%
+  summarise(n = n(), mediana = median(usado), media = mean(usado), .groups = "drop")
+
+# Tilt y sesiones largas
+sobre_general <- mean(partidas$sobre_esp, na.rm = TRUE)
+tras_derrota  <- partidas %>% filter(anterior == "derrota", !is.na(sobre_esp))
+sesion_larga  <- partidas %>% filter(n_en_sesion >= 6, !is.na(sobre_esp))
+
+# Aperturas
+por_apertura <- partidas %>%
+  filter(!is.na(familia)) %>%
+  group_by(color_es, familia) %>%
+  resumir() %>%
+  filter(n >= min_partidas_apertura) %>%
+  arrange(sobre_esp)
+```
+
+**Cuenta:** [`r usuario`](https://lichess.org/@/`r usuario`) · **Partidas rated analizadas:** `r n_total` (`r format(min(partidas$inicio), "%d/%m/%Y")` – `r format(max(partidas$inicio), "%d/%m/%Y")`) · **Con análisis del motor:** `r n_evaluadas`
+
+::: {.callout-note}
+## Cómo leer este informe
+La columna **Sobre lo esperado** compara tus puntos reales con los que predice la diferencia de ELO. Un +5 % significa que sacaste 5 puntos más por cada 100 partidas de lo que te correspondía según el ELO de tus rivales. Con pocas partidas (columna *Partidas*), diferencias incluso de ±10 % pueden ser ruido.
+
+Las `r n_provisionales` partidas en que tú o tu rival tenían **ELO provisional** (las primeras de cada cuenta, que empiezan en 1500) cuentan para el % de puntos, pero no para las columnas *Esperado por ELO* ni *Sobre lo esperado*, ni para el gráfico de evolución.
+:::
+
+::: {.callout-tip}
+## Descargar tus partidas en PGN
+`r enlace_txt(archivo_pgn_liviano, paste0("PGN para Claude (", length(pgn_liviano), " partidas, ", tam_mb(archivo_pgn_liviano), ")"))` `r enlace_txt(archivo_pgn_completo, paste0("PGN completo (", length(pgns), " partidas, ", tam_mb(archivo_pgn_completo), ")"))`
+
+El **PGN para Claude** trae tus `r length(pgn_liviano)` partidas más recientes solo con jugadas y encabezados (ELO, apertura, resultado, ritmo), para que quepa entero en una conversación: súbelo a claude.ai y pídele que analice tus partidas. El **PGN completo** incluye todas las partidas con relojes, evaluaciones del motor y comentarios de errores; sirve para importarlo en un estudio de Lichess, ChessBase o SCID, pero es demasiado grande para pasárselo a Claude de una vez. Ambos archivos quedan también en la carpeta `salida/`.
+:::
+
+# Resumen
+
+```{r}
+#| label: resumen
+mi_prov <- function(color, pb, pn) if_else(color == "white", pb, pn)
+hace_30 <- max(partidas$inicio) - days(30)
+elo_actual <- partidas %>%
+  mutate(elo_despues = mi_elo + coalesce(mi_dif, 0L),
+         prov_mio    = mi_prov(color, prov_blancas, prov_negras)) %>%
+  group_by(ritmo) %>%
+  summarise(
+    Partidas      = n(),
+    `ELO actual`  = last(elo_despues),
+    `ELO máximo`  = if (all(prov_mio)) NA_integer_ else max(elo_despues[!prov_mio]),
+    elo_hace_30   = last(c(NA, elo_despues[inicio < hace_30 & !prov_mio])),
+    `% puntos`    = pct(mean(puntos)),
+    `Sobre lo esperado` = if (all(is.na(sobre_esp))) "—" else pct_signo(mean(sobre_esp, na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  mutate(`Últimos 30 días` = if_else(is.na(elo_hace_30), "—",
+                                     sprintf("%+d", `ELO actual` - elo_hace_30))) %>%
+  mutate(`ELO máximo` = if_else(is.na(`ELO máximo`), "—", as.character(`ELO máximo`))) %>%
+  select(-elo_hace_30) %>%
+  arrange(desc(Partidas)) %>%
+  rename(Ritmo = ritmo)
+kable(elo_actual)
+```
+
+# Qué entrenar
+
+Tus prioridades según los datos, de lo que más puntos cuesta a lo que menos. Se recalculan cada vez que se actualiza el informe.
+
+```{r}
+#| label: prioridades
+#| results: asis
+prioridades <- list()
+agregar <- function(titulo, texto, enlaces = character()) {
+  links <- if (length(enlaces)) paste0(" → ", paste0("[", names(enlaces), "](", enlaces, ")", collapse = " · ")) else ""
+  prioridades[[length(prioridades) + 1]] <<- paste0("**", titulo, "** ", texto, links)
+}
+f1 <- function(x) format(round(x, 1), nsmall = 1, decimal.mark = ",")
+
+if (n_motor >= 5) {
+  colg <- cuantos("pieza_colgada")
+  if (colg / n_motor >= 0.2) agregar(
+    "Deja de regalar piezas.",
+    sprintf("En %d partidas analizadas dejaste una pieza colgando %d veces (%s por partida; tus rivales, %s). Antes de soltar la pieza, haz el chequeo: *¿qué queda sin defensa y qué capturas, jaques o amenazas tiene mi rival?*",
+            n_motor, colg, f1(colg / n_motor), f1(cuantos("pieza_colgada", "Rival") / n_motor)),
+    c(`Puzzles: pieza colgada` = "https://lichess.org/training/hangingPiece")
+  )
+  mnv <- cuantos("mate_no_visto"); cem <- cuantos("cae_en_mate")
+  if (mnv + cem >= 2) agregar(
+    "Entrena los mates.",
+    sprintf("No viste %d mate%s forzado%s que tenías y permitiste %d mate%s evitable%s. Busca siempre primero los jaques: los tuyos y los de tu rival.",
+            mnv, if (mnv == 1) "" else "s", if (mnv == 1) "" else "s",
+            cem, if (cem == 1) "" else "s", if (cem == 1) "" else "s"),
+    c(`Mate en 1` = "https://lichess.org/training/mateIn1",
+      `Mate en 2` = "https://lichess.org/training/mateIn2")
+  )
+  grat <- cuantos("pieza_gratis")
+  if (grat / n_motor >= 0.15) agregar(
+    "Captura lo que te regalan.",
+    sprintf("%d veces tu rival dejó una pieza sin defensa y no la tomaste. Después de cada jugada del rival pregúntate: *¿qué cambió? ¿quedó algo colgando?*", grat),
+    c(`Puzzles: ventaja material` = "https://lichess.org/training/advantage")
+  )
+}
+
+if (n_derrotas >= 5 && nrow(perdidas_tiempo) / n_derrotas >= 0.2 ||
+    isTRUE(pct_apuro_yo >= 0.35 && pct_apuro_yo > pct_apuro_rival + 0.1)) agregar(
+  "Administra el reloj.",
+  sprintf("Perdiste %d de tus %d derrotas por tiempo y en %s ritmo %s llegaste con menos de %d s en el %s de las partidas (tus rivales, %s). Juega rápido lo que ya conoces de la apertura y guarda el tiempo para el medio juego. Si sigue pasando, prueba un ritmo con incremento (3+2 o 10+5).",
+          nrow(perdidas_tiempo), n_derrotas, "tu", control_principal, apuro_seg,
+          pct(pct_apuro_yo), pct(pct_apuro_rival))
+)
+
+if (nrow(con_ventaja) >= 4) {
+  conv <- mean(con_ventaja$resultado == "victoria")
+  if (conv < 0.8) agregar(
+    "Remata las partidas ganadas.",
+    sprintf("De las %d partidas en que llegaste a +%d, ganaste solo el %s. Con ventaja: cambia piezas, no te apures, y antes de atacar revisa las amenazas del rival. Mira la tabla *Partidas ganadas que se escaparon*.",
+            nrow(con_ventaja), ventaja_ganada / 100, pct(conv)),
+    c(`Puzzles: rematar` = "https://lichess.org/training/crushing",
+      `Finales básicos` = "https://lichess.org/practice")
+  )
+}
+
+lento <- tiempo_juicio %>% select(tipo, n, mediana)
+t_grave  <- lento %>% filter(tipo == "Error grave")
+t_normal <- lento %>% filter(tipo == "Jugada normal")
+if (nrow(t_grave) && nrow(t_normal) && t_grave$n >= 5 && t_grave$mediana < 0.75 * t_normal$mediana) agregar(
+  "Piensa antes de las jugadas críticas.",
+  sprintf("Tus errores graves los jugaste en %s s (mediana), contra %s s en una jugada normal: fallas cuando juegas por impulso. Antes de capturar, dar jaque o mover una pieza atacada, date 3 segundos extra.",
+          f1(t_grave$mediana), f1(t_normal$mediana))
+)
+
+gf <- graves_fase %>% filter(jugadas >= 50) %>% arrange(desc(tasa))
+if (nrow(gf) >= 2 && gf$tasa[1] >= 1.3 * gf$tasa[2]) {
+  enlace_fase <- c(Apertura = "https://lichess.org/training/opening",
+                   `Medio juego` = "https://lichess.org/training/middlegame",
+                   Final = "https://lichess.org/training/endgame")
+  fase1 <- as.character(gf$fase[1])
+  agregar(
+    sprintf("Tu fase más débil: %s.", str_to_lower(fase1)),
+    sprintf("Cometes %s errores graves cada 100 jugadas en %s, contra %s en %s.",
+            f1(gf$tasa[1]), str_to_lower(fase1), f1(gf$tasa[2]), str_to_lower(gf$fase[2])),
+    setNames(enlace_fase[fase1], paste("Puzzles:", str_to_lower(fase1)))
+  )
+}
+
+if (nrow(tras_derrota) >= 10 && mean(tras_derrota$sobre_esp) < sobre_general - 0.07) agregar(
+  "Para después de perder.",
+  sprintf("En la partida siguiente a una derrota (en la misma sesión) rindes %s sobre lo esperado, contra %s en general. Regla: tras 2 derrotas seguidas, termina la sesión.",
+          pct_signo(mean(tras_derrota$sobre_esp)), pct_signo(sobre_general))
+)
+
+if (nrow(sesion_larga) >= 10 && mean(sesion_larga$sobre_esp) < sobre_general - 0.07) agregar(
+  "Haz sesiones más cortas.",
+  sprintf("De la 6.ª partida en adelante en una sesión rindes %s sobre lo esperado, contra %s en general. El cansancio te cuesta puntos.",
+          pct_signo(mean(sesion_larga$sobre_esp)), pct_signo(sobre_general))
+)
+
+peor <- por_apertura %>% filter(sobre_esp < -0.10) %>% slice(1)
+if (nrow(peor)) agregar(
+  sprintf("Revisa la %s con %s.", peor$familia, str_to_lower(peor$color_es)),
+  sprintf("Sacas %s bajo lo esperado en %d partidas. Repasa sus ideas principales o cámbiala por algo que entiendas mejor.",
+          pct(abs(peor$sobre_esp)), peor$n),
+  setNames(paste0("https://lichess.org/opening/", str_replace_all(str_remove_all(peor$familia, "[',]"), " ", "_")),
+           "Explorador de aperturas")
+)
+
+if (length(prioridades) == 0) {
+  cat("_No aparece ninguna debilidad clara con los datos actuales. Sigue jugando y revisa tus partidas perdidas._\n\n")
+} else {
+  cat(paste0(seq_along(prioridades), ". ", unlist(prioridades), collapse = "\n"), "\n\n")
+}
+cat("Además, revisa con calma las **[partidas para revisar](#partidas-para-revisar)**: el error que más te costó en cada derrota reciente, con enlace directo a la jugada.\n")
+```
+
+## ¿Estás mejorando?
+
+Tus partidas divididas en tramos consecutivos, de la más antigua a la más reciente.
+
+```{r}
+#| label: tendencia
+#| fig-height: 5
+errores_partida <- ev %>%
+  filter(es_mia) %>%
+  group_by(id) %>%
+  summarise(graves = sum(juicio == "Blunder", na.rm = TRUE),
+            colgadas = if (first(con_sf)) sum(motivo == "pieza_colgada", na.rm = TRUE) else NA_real_,
+            .groups = "drop")
+
+bloque <- max(10, ceiling(n_total / 8))
+evolucion <- partidas %>%
+  mutate(tramo = (row_number() - 1) %/% bloque) %>%
+  left_join(errores_partida, by = "id") %>%
+  group_by(tramo) %>%
+  summarise(Desde = min(inicio), Hasta = max(inicio), n = n(),
+            pct_puntos = mean(puntos), sobre_esp = mean(sobre_esp, na.rm = TRUE),
+            analizadas = sum(!is.na(graves)),
+            graves = mean(graves, na.rm = TRUE), colgadas = mean(colgadas, na.rm = TRUE),
+            .groups = "drop") %>%
+  mutate(etiqueta = fct_inorder(paste0(format(Desde, "%d/%m"), "–", format(Hasta, "%d/%m"))))
+
+evolucion %>%
+  transmute(etiqueta,
+            `Puntos sobre lo esperado` = sobre_esp,
+            `Errores graves por partida` = if_else(analizadas >= 3, graves, NA_real_),
+            `Piezas colgadas por partida` = if_else(analizadas >= 3, colgadas, NA_real_)) %>%
+  pivot_longer(-etiqueta) %>%
+  filter(!is.na(value), !is.nan(value)) %>%
+  mutate(name = fct_inorder(name)) %>%
+  ggplot(aes(etiqueta, value, group = 1)) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_line(colour = col_yo, linewidth = 1) +
+  geom_point(colour = col_yo, size = 2) +
+  facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+evolucion %>%
+  transmute(Tramo = as.character(etiqueta), n, pct_puntos, sobre_esp,
+            `Errores graves / partida` = if_else(analizadas > 0, f1(graves), "—"),
+            `Piezas colgadas / partida` = if_else(is.nan(colgadas) | is.na(colgadas), "—", f1(colgadas))) %>%
+  mostrar()
+```
+
+Lo ideal: que *puntos sobre lo esperado* suba y que *errores graves* y *piezas colgadas* bajen. Si tu ELO sube, tus rivales son más fuertes, así que el % de puntos puede quedarse igual aunque estés jugando mejor.
+
+# Evolución del ELO
+
+```{r}
+#| label: elo
+partidas %>%
+  mutate(elo_despues = mi_elo + coalesce(mi_dif, 0L)) %>%
+  filter(!mi_prov(color, prov_blancas, prov_negras)) %>%
+  group_by(ritmo) %>% filter(n() >= 3) %>% mutate(n_partida = row_number()) %>% ungroup() %>%
+  ggplot(aes(n_partida, elo_despues, colour = ritmo)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.2) +
+  scale_colour_manual(values = c(blitz = col_yo, bullet = col_malo, rapid = "#264653",
+                                 classical = "#e9c46a", ultraBullet = "#8d99ae"),
+                      na.value = "grey50") +
+  labs(x = "Partida n.º (sin las de ELO provisional)", y = "ELO tras la partida", colour = "Ritmo")
+```
+
+# Rendimiento según la fuerza del rival
+
+¿Rindes igual contra rivales más fuertes que contra más débiles? Se agrupan las partidas por la diferencia entre el ELO del rival y el tuyo (sin las partidas con ELO provisional).
+
+```{r}
+#| label: rival
+por_fuerza <- partidas %>%
+  filter(!provisional) %>%
+  mutate(dif = elo_rival - mi_elo,
+         tramo = cut(dif, c(-Inf, -150, -50, 50, 150, Inf),
+                     labels = c("Mucho más débil\n(< −150)", "Más débil\n(−150 a −50)",
+                                "Parejo\n(±50)", "Más fuerte\n(50 a 150)",
+                                "Mucho más fuerte\n(> 150)"))) %>%
+  group_by(tramo) %>%
+  resumir()
+
+por_fuerza %>%
+  mutate(eje = fct_inorder(paste0(tramo, "\nn = ", n))) %>%
+  select(eje, pct_puntos, esperado) %>%
+  pivot_longer(c(pct_puntos, esperado)) %>%
+  mutate(name = recode(name, pct_puntos = "Real", esperado = "Esperado por ELO")) %>%
+  ggplot(aes(eje, value, fill = name)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  scale_fill_manual(values = c(Real = col_yo, `Esperado por ELO` = col_rival)) +
+  scale_y_continuous(labels = pct, limits = c(0, 1)) +
+  labs(x = NULL, y = "% de puntos", fill = NULL)
+
+por_fuerza %>% mutate(tramo = str_replace(tramo, "\n", " ")) %>%
+  rename(`Rival` = tramo) %>% mostrar()
+```
+
+# Blancas contra negras
+
+```{r}
+#| label: color
+partidas %>% group_by(Color = color_es) %>% resumir() %>% mostrar()
+```
+
+# Aperturas
+
+Rendimiento por familia de apertura (p. ej. "Sicilian Defense" agrupa todas sus variantes), con al menos `r min_partidas_apertura` partidas con un mismo color. Ordenado de peor a mejor.
+
+```{r}
+#| label: aperturas-grafico
+#| fig-height: !expr max(3, 0.35 * nrow(por_apertura) + 1.5)
+#| results: asis
+if (nrow(por_apertura) == 0) {
+  cat("_Ninguna apertura llega al mínimo de partidas todavía._\n")
+} else {
+  print(
+    por_apertura %>%
+      mutate(eje = fct_reorder(paste(familia, color_es, sep = "___"), sobre_esp)) %>%
+      ggplot(aes(sobre_esp, eje, fill = sobre_esp > 0)) +
+      geom_col() +
+      geom_text(aes(label = paste0("n=", n), hjust = if_else(sobre_esp > 0, -0.15, 1.15)), size = 3) +
+      facet_wrap(~ color_es, scales = "free_y") +
+      scale_y_discrete(labels = ~ str_remove(.x, "___.*$")) +
+      scale_fill_manual(values = c(`TRUE` = col_yo, `FALSE` = col_malo), guide = "none") +
+      scale_x_continuous(labels = pct_signo, expand = expansion(mult = 0.3)) +
+      labs(x = "Puntos sobre lo esperado por ELO", y = NULL)
+  )
+  cat("\n\n")
+  print(por_apertura %>% rename(Color = color_es, Familia = familia) %>% mostrar())
+}
+```
+
+## Tus primeras jugadas
+
+Las secuencias de las 4 primeras medias jugadas que más se repiten en tus partidas (tus jugadas y las del rival).
+
+```{r}
+#| label: arbol
+partidas %>%
+  filter(medias_jugadas >= 4) %>%
+  mutate(inicio_partida = word(jugadas, 1, 4)) %>%
+  group_by(Color = color_es, `Primeras jugadas` = inicio_partida) %>%
+  resumir() %>%
+  filter(n >= 2) %>%
+  group_by(Color) %>%
+  slice_max(n, n = 8, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(Color, `Primeras jugadas`, n, V, E, D, pct_puntos, sobre_esp) %>%
+  mostrar()
+```
+
+# Sesiones y cansancio
+
+Una **sesión** es un grupo de partidas seguidas con menos de `r pausa_sesion_min` minutos de pausa entre una y otra.
+
+```{r}
+#| label: sesiones
+n_sesiones <- n_distinct(partidas$sesion)
+```
+
+Jugaste `r n_sesiones` sesiones, con una media de `r round(n_total / n_sesiones, 1)` partidas por sesión.
+
+```{r}
+#| label: sesiones-tabla
+partidas %>%
+  mutate(`Partida en la sesión` = case_when(
+    n_en_sesion == 1 ~ "1.ª", n_en_sesion == 2 ~ "2.ª", n_en_sesion == 3 ~ "3.ª",
+    n_en_sesion <= 5 ~ "4.ª–5.ª", TRUE ~ "6.ª o más"
+  )) %>%
+  group_by(`Partida en la sesión`) %>%
+  resumir() %>%
+  mostrar()
+```
+
+**Tras ganar o perder** (solo partidas dentro de la misma sesión): ¿te afecta el resultado de la partida anterior?
+
+```{r}
+#| label: tilt
+partidas %>%
+  filter(!is.na(anterior)) %>%
+  group_by(`Partida anterior` = str_to_sentence(anterior)) %>%
+  resumir() %>%
+  mostrar()
+```
+
+## Hora del día
+
+```{r}
+#| label: hora
+partidas %>%
+  mutate(Franja = cut(hora, c(-1, 5, 11, 17, 23),
+                      labels = c("Madrugada (0–6 h)", "Mañana (6–12 h)",
+                                 "Tarde (12–18 h)", "Noche (18–24 h)"))) %>%
+  group_by(Franja) %>%
+  resumir() %>%
+  mostrar()
+```
+
+# Cómo terminan tus partidas
+
+```{r}
+#| label: final-partidas
+#| fig-height: 3.5
+partidas %>%
+  filter(resultado != "empate") %>%
+  mutate(estado = coalesce(traducir_estado[estado], estado),
+         resultado = if_else(resultado == "victoria", "Victorias", "Derrotas")) %>%
+  count(resultado, estado) %>%
+  group_by(resultado) %>% mutate(pct = n / sum(n)) %>% ungroup() %>%
+  ggplot(aes(pct, fct_reorder(estado, n), fill = resultado)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = paste0(pct(pct), " (", n, ")")),
+            position = position_dodge(width = 0.8), hjust = -0.1, size = 3) +
+  scale_fill_manual(values = c(Victorias = col_yo, Derrotas = col_malo)) +
+  scale_x_continuous(labels = pct, expand = expansion(mult = c(0, 0.3))) +
+  labs(x = "% de tus victorias / derrotas", y = NULL, fill = NULL)
+```
+
+## Duración
+
+```{r}
+#| label: duracion
+partidas %>%
+  mutate(Duración = cut(n_jugadas, c(-Inf, 24, 40, Inf),
+                        labels = c("Corta (< 25 jugadas)", "Media (25–40)", "Larga (> 40)"))) %>%
+  group_by(Duración) %>%
+  resumir() %>%
+  mostrar()
+```
+
+# Rivales repetidos
+
+```{r}
+#| label: rivales
+#| results: asis
+rivales <- partidas %>%
+  group_by(Rival = rival) %>%
+  resumir() %>%
+  filter(n >= 2) %>%
+  arrange(desc(n), desc(pct_puntos))
+if (nrow(rivales) == 0) {
+  cat("_No has jugado más de una vez contra el mismo rival._\n")
+} else {
+  print(mostrar(rivales))
+}
+```
+
+# El reloj
+
+Esta sección usa solo tu ritmo más jugado, **`r control_principal`** (`r n_control` partidas), para que los tiempos sean comparables. Perdiste **`r nrow(perdidas_tiempo)`** partidas por tiempo y ganaste **`r nrow(ganadas_tiempo)`** así.
+
+## Tiempo restante a lo largo de la partida
+
+Mediana de segundos que quedan en el reloj después de cada jugada (solo jugadas a las que llegaron al menos 5 partidas).
+
+```{r}
+#| label: reloj-curva
+pj %>%
+  group_by(jugada, quien) %>%
+  summarise(mediana = median(reloj), partidas = n_distinct(id), .groups = "drop") %>%
+  filter(partidas >= 5) %>%
+  ggplot(aes(jugada, mediana, colour = quien)) +
+  geom_hline(yintercept = apuro_seg, linetype = "dashed", colour = col_malo) +
+  annotate("text", x = 1, y = apuro_seg, label = paste0("apuro (", apuro_seg, " s)"),
+           vjust = -0.5, hjust = 0, size = 3, colour = col_malo) +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = c(Tú = col_yo, Rival = col_rival)) +
+  labs(x = "Número de jugada", y = "Segundos restantes (mediana)", colour = NULL)
+```
+
+## Tiempo por jugada en cada fase
+
+```{r}
+#| label: reloj-fase
+pj %>%
+  group_by(fase, quien) %>%
+  summarise(seg = mean(usado, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = quien, values_from = seg) %>%
+  mutate(across(c(Tú, Rival), ~ sprintf("%.1f s", .x))) %>%
+  rename(Fase = fase, `Tú (seg. por jugada)` = Tú, `Rival (seg. por jugada)` = Rival) %>%
+  kable()
+```
+
+## Apuro de tiempo
+
+Llegaste a tener menos de `r apuro_seg` s en el reloj en el **`r pct(pct_apuro_yo)`** de tus partidas; tus rivales, en el `r pct(pct_apuro_rival)`.
+
+```{r}
+#| label: reloj-apuro
+partidas %>%
+  filter(control == control_principal) %>%
+  left_join(apuro %>% filter(quien == "Tú") %>% select(id, llego), by = "id") %>%
+  mutate(`¿Llegaste al apuro?` = if_else(coalesce(llego, FALSE),
+                                         paste0("Sí (< ", apuro_seg, " s)"), "No")) %>%
+  group_by(`¿Llegaste al apuro?`) %>%
+  resumir() %>%
+  mostrar()
+```
+
+```{r}
+#| label: reloj-perdidas
+#| results: asis
+if (nrow(perdidas_tiempo) > 0) {
+  ref <- pj %>%
+    filter(id %in% perdidas_tiempo$id, jugada == 15) %>%
+    group_by(quien) %>% summarise(m = median(reloj), .groups = "drop")
+  cat(sprintf(
+    "En las partidas que **perdiste por tiempo**, la mediana de jugadas fue %d. En la jugada 15 te quedaban %s s (mediana) y a tu rival %s s.\n",
+    as.integer(median(perdidas_tiempo$n_jugadas)),
+    round(ref$m[ref$quien == "Tú"]), round(ref$m[ref$quien == "Rival"])
+  ))
+}
+```
+
+## ¿Cuánto piensas antes de equivocarte?
+
+Segundos que usaste (mediana) en cada tipo de jugada, en `r control_principal` y sin contar las 5 primeras jugadas. Si los errores graves salen mucho más rápido que una jugada normal, estás jugando por impulso; si salen mucho más lentos, suelen ser jugadas hechas en apuro después de pensar demasiado.
+
+```{r}
+#| label: reloj-errores
+#| results: asis
+if (nrow(tiempo_juicio) == 0) {
+  cat("_Todavía no hay partidas analizadas en este ritmo._\n")
+} else {
+  print(tiempo_juicio %>%
+    transmute(`Tipo de jugada` = tipo, Jugadas = n,
+              `Mediana (s)` = sprintf("%.1f", mediana), `Media (s)` = sprintf("%.1f", media)) %>%
+    kable())
+}
+```
+
+# Errores
+
+Esta sección usa las **`r n_evaluadas`** partidas con análisis del motor: `r n_prec` analizadas en Lichess y el resto analizadas con Stockfish (profundidad `r motor_profundidad`) cada vez que se actualiza el informe. Los enlaces abren la partida en Lichess; ahí puedes pedir el análisis completo del servidor.
+
+```{r}
+#| label: sin-analisis
+#| results: asis
+if (n_evaluadas == 0) cat("_Ninguna partida tiene análisis del motor todavía. Instala Stockfish y `pip install chess` para analizarlas localmente, o pide el análisis en Lichess._\n")
+```
+
+## Tipos de error
+
+Qué hay detrás de tus errores y errores graves, por cada 10 partidas (las `r n_motor` analizadas con Stockfish).
+
+```{r}
+#| label: tipos-error
+#| results: asis
+if (n_motor == 0) {
+  cat("_Todavía no hay partidas analizadas con Stockfish._\n")
+} else {
+  print(expand_grid(quien = c("Tú", "Rival"), motivo = names(motivos_es)) %>%
+    left_join(tipos %>% mutate(quien = as.character(quien)), by = c("quien", "motivo")) %>%
+    mutate(motivo = factor(motivos_es[motivo], levels = motivos_es),
+           por10 = 10 * coalesce(n, 0L) / n_motor) %>%
+    select(quien, motivo, por10) %>%
+    pivot_wider(names_from = quien, values_from = por10) %>%
+    arrange(motivo) %>%
+    transmute(`Tipo de error` = motivo,
+              `Tú` = sprintf("%.1f", Tú), Rival = sprintf("%.1f", Rival)) %>%
+    kable())
+  cat("\n\n*Pieza colgada*: la mejor respuesta del rival te captura una pieza (caballo o mayor). *Pieza gratis*: la mejor jugada era capturar una pieza y no lo hiciste. *Otros*: errores posicionales, tácticas más largas, finales, etc.\n")
+}
+```
+
+## Errores que repites en la apertura
+
+Tus errores (normales y graves) en las primeras 12 jugadas, agrupados por la secuencia exacta de jugadas que llevó a ellos. Si un mismo error aparece varias veces, apréndete la jugada correcta: es la mejora más barata que hay.
+
+```{r}
+#| label: errores-apertura
+#| results: asis
+err_ap <- ev %>%
+  filter(es_mia, juicio %in% c("Mistake", "Blunder"), ply <= 24) %>%
+  left_join(partidas %>% select(id, jugadas, inicio, color_es), by = "id") %>%
+  mutate(linea = map2_chr(jugadas, ply, ~ numerar(head(str_split(.x, " ")[[1]], .y - 1))),
+         tu_jugada = jugada_txt(ply, san))
+
+repetidos <- err_ap %>%
+  group_by(color_es, linea, tu_jugada) %>%
+  summarise(Veces = n(), Mejor = first(na.omit(mejor)),
+            Partidas = paste(enlace_ply(id, color, ply, seq_along(id)), collapse = " "),
+            .groups = "drop") %>%
+  filter(Veces >= 2) %>%
+  arrange(desc(Veces))
+
+if (nrow(err_ap) == 0) {
+  cat("_No hay errores en la apertura en las partidas analizadas._\n")
+} else if (nrow(repetidos) > 0) {
+  print(repetidos %>%
+    transmute(Color = color_es, `Después de` = linea, `Jugaste` = tu_jugada,
+              `Mejor era` = coalesce(Mejor, "—"), Veces, Partidas) %>%
+    kable())
+} else {
+  cat("_Todavía no repites el mismo error de apertura. Estos son tus últimos errores en la apertura:_\n\n")
+  print(err_ap %>%
+    arrange(desc(inicio)) %>%
+    head(10) %>%
+    transmute(Fecha = format(inicio, "%d/%m/%Y"), Color = color_es, `Después de` = linea,
+              Jugaste = enlace_ply(id, color, ply, tu_jugada), `Mejor era` = coalesce(mejor, "—"),
+              Tipo = if_else(juicio == "Blunder", "Error grave", "Error")) %>%
+    kable())
+}
+```
+
+## Errores por fase
+
+**Errores graves por cada 100 jugadas** (imprecisiones = pierden ~0,5 peones; errores = ~1; errores graves = ~3 o más).
+
+```{r}
+#| label: errores-fase
+#| eval: !expr n_evaluadas > 0
+por_fase <- ev %>%
+  group_by(fase, quien) %>%
+  summarise(jugadas = n(),
+            Imprecisiones = 100 * sum(juicio == "Inaccuracy", na.rm = TRUE) / jugadas,
+            Errores       = 100 * sum(juicio == "Mistake", na.rm = TRUE) / jugadas,
+            `Errores graves` = 100 * sum(juicio == "Blunder", na.rm = TRUE) / jugadas,
+            .groups = "drop")
+
+por_fase %>%
+  pivot_longer(c(Imprecisiones, Errores, `Errores graves`)) %>%
+  mutate(name = factor(name, levels = c("Imprecisiones", "Errores", "Errores graves"))) %>%
+  ggplot(aes(fase, value, fill = quien)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  facet_wrap(~ name) +
+  scale_fill_manual(values = c(Tú = col_yo, Rival = col_rival)) +
+  labs(x = NULL, y = "Por cada 100 jugadas", fill = NULL)
+
+fases_prec <- partidas %>%
+  filter(!is.na(mi_prec)) %>%
+  transmute(
+    Apertura      = map_dbl(mis_fases, ~ .x$opening %||% NA_real_),
+    `Medio juego` = map_dbl(mis_fases, ~ .x$middlegame %||% NA_real_),
+    Final         = map_dbl(mis_fases, ~ .x$endgame %||% NA_real_),
+    rApertura      = map_dbl(fases_rival, ~ .x$opening %||% NA_real_),
+    `rMedio juego` = map_dbl(fases_rival, ~ .x$middlegame %||% NA_real_),
+    rFinal         = map_dbl(fases_rival, ~ .x$endgame %||% NA_real_)
+  ) %>%
+  summarise(across(everything(), ~ mean(.x, na.rm = TRUE)))
+
+tibble(
+  Fase = c("Apertura", "Medio juego", "Final"),
+  `Tu precisión media` = unlist(fases_prec[1, 1:3]),
+  `Precisión del rival` = unlist(fases_prec[1, 4:6])
+) %>%
+  mutate(across(-Fase, ~ if_else(is.nan(.x), "—", sprintf("%.0f %%", .x)))) %>%
+  kable()
+```
+
+## ¿En qué jugada cometes los errores graves?
+
+```{r}
+#| label: errores-jugada
+#| fig-height: 3.5
+#| eval: !expr n_evaluadas > 0
+ev %>%
+  filter(es_mia, juicio == "Blunder") %>%
+  ggplot(aes(jugada)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = col_malo, colour = "white") +
+  labs(x = "Número de jugada", y = "Errores graves")
+```
+
+## Errores según el reloj
+
+Tus errores (normales y graves) por cada 100 jugadas según el tiempo que te quedaba al jugar, en todos los ritmos. Ojo: las jugadas con poco reloj suelen ser de finales simplificados o de posiciones ya decididas, así que una tasa menor ahí no significa que juegues mejor con prisa.
+
+```{r}
+#| label: errores-reloj
+#| eval: !expr n_evaluadas > 0
+ev %>%
+  filter(es_mia, !is.na(reloj)) %>%
+  mutate(`Tiempo en tu reloj` = cut(reloj, c(-Inf, apuro_seg, 60, Inf),
+                                    labels = c(paste0("< ", apuro_seg, " s"),
+                                               paste0(apuro_seg, "–60 s"), "> 60 s"))) %>%
+  group_by(`Tiempo en tu reloj`) %>%
+  summarise(Jugadas = n(),
+            `Errores + graves` = sum(juicio %in% c("Mistake", "Blunder")),
+            `Por cada 100 jugadas` = sprintf("%.1f", 100 * `Errores + graves` / Jugadas)) %>%
+  kable()
+```
+
+## Precisión y resultado
+
+```{r}
+#| label: precision
+#| eval: !expr n_prec > 0
+partidas %>%
+  filter(!is.na(mi_prec)) %>%
+  group_by(Resultado = str_to_sentence(resultado)) %>%
+  summarise(Partidas = n(),
+            `Tu precisión media` = sprintf("%.0f %%", mean(mi_prec)),
+            `Precisión del rival` = sprintf("%.0f %%", mean(prec_rival, na.rm = TRUE))) %>%
+  kable()
+```
+
+Precisión calculada por Lichess (solo las `r n_prec` partidas analizadas allá).
+
+## Convertir ventajas y salvar partidas
+
+```{r}
+#| label: conversion
+#| results: asis
+if (n_evaluadas > 0) {
+  tibble(
+    Situación = c(paste0("Llegaste a +", ventaja_ganada / 100, " o más"),
+                  paste0("Llegaste a −", ventaja_ganada / 100, " o peor")),
+    Partidas  = c(nrow(con_ventaja), nrow(con_desventaja)),
+    Ganaste   = c(sum(con_ventaja$resultado == "victoria"), sum(con_desventaja$resultado == "victoria")),
+    Tablas    = c(sum(con_ventaja$resultado == "empate"), sum(con_desventaja$resultado == "empate")),
+    Perdiste  = c(sum(con_ventaja$resultado == "derrota"), sum(con_desventaja$resultado == "derrota"))
+  ) %>%
+    mutate(`% de puntos` = if_else(Partidas > 0, pct((Ganaste + Tablas / 2) / Partidas), "—")) %>%
+    kable() %>% print()
+  cat("\nEn tu nivel, las partidas casi nunca se deciden por la primera ventaja: se deciden por quién comete el último error grave. Si salvas muchas partidas perdidas, ¡no abandones antes de tiempo!\n")
+}
+```
+
+## Partidas ganadas que se escaparon
+
+Partidas en que llegaste a tener **+`r ventaja_ganada / 100`** o más según el motor y no ganaste. Revisarlas suele ser lo que más enseña.
+
+```{r}
+#| label: escapadas
+#| results: asis
+if (n_evaluadas > 0) {
+  escapadas <- con_ventaja %>%
+    rename(max_ventaja = max_v) %>%
+    filter(resultado != "victoria") %>%
+    arrange(desc(max_ventaja), desc(inicio)) %>%
+    head(15)
+  if (nrow(escapadas) == 0) {
+    cat("_Ninguna: cuando llegaste a +3 lo convertiste._\n")
+  } else {
+    print(escapadas %>%
+      transmute(
+        Partida = enlace,
+        Fecha = format(inicio, "%d/%m/%Y"),
+        Color = color_es,
+        Rival = rival,
+        `Ventaja máxima` = if_else(max_ventaja >= 1000, "Mate", sprintf("%+.1f", max_ventaja / 100)),
+        `En la jugada` = jugada_max,
+        Resultado = paste(str_to_sentence(resultado), "·", coalesce(traducir_estado[estado], estado))
+      ) %>%
+      kable())
+  }
+}
+```
+
+# Partidas para revisar
+
+Tus últimas derrotas y tablas analizadas, con **la jugada que más te costó** en cada una (la mayor caída en tu probabilidad de ganar). Haz clic en la jugada para abrirla en Lichess justo en ese momento: antes de mirar la respuesta, busca tú la mejor jugada.
+
+```{r}
+#| label: revisar
+#| results: asis
+peores <- ev %>%
+  filter(!is.na(ev_mia)) %>%
+  arrange(id, ply) %>%
+  group_by(id) %>%
+  mutate(ev_antes = lag(ev_mia, default = 0),
+         caida = wp(ev_antes) - wp(ev_mia)) %>%
+  filter(es_mia) %>%
+  slice_max(caida, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  inner_join(partidas %>% select(id, inicio, rival, color_es), by = "id") %>%
+  filter(resultado != "victoria", caida >= 0.2) %>%
+  arrange(desc(inicio)) %>%
+  head(12)
+
+fmt_ev <- function(x) if_else(abs(x) >= 1000, if_else(x > 0, "Mate", "−Mate"), sprintf("%+.1f", x / 100))
+
+if (nrow(peores) == 0) {
+  cat("_No hay derrotas analizadas todavía._\n")
+} else {
+  print(peores %>%
+    transmute(
+      Fecha = format(inicio, "%d/%m/%Y"),
+      Color = color_es,
+      Rival = rival,
+      Resultado = paste(str_to_sentence(resultado), "·", coalesce(traducir_estado[estado], estado)),
+      Jugada = enlace_ply(id, color, ply, jugada_txt(ply, san)),
+      `Mejor era` = coalesce(mejor, "—"),
+      Evaluación = paste(fmt_ev(ev_antes), "→", fmt_ev(ev_mia)),
+      Tipo = coalesce(motivos_es[motivo], if_else(juicio == "Blunder", "Error grave", "Error"))
+    ) %>%
+    kable())
+}
+```
+
+::: {.callout-tip}
+## Cómo estudiar estas partidas
+1. Abre la jugada y, **sin mirar el motor**, busca qué se te pasó: ¿qué amenazaba el rival?, ¿qué pieza quedaba sin defensa?
+2. Recién entonces compara con la mejor jugada.
+3. Escribe en una línea la lección ("revisar los jaques del rival antes de mover la dama"). Cuando la misma lección se repite, ya sabes qué entrenar.
+:::

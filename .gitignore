@@ -4,3 +4,7 @@
 Rplots.pdf
 datos/
 salida/
+informe_lichess.html
+informe_lichess_files/
+_site/
+__pycache__/
