@@ -335,6 +335,81 @@ mostrar <- function(df, ...) {
     kable(...)
 }
 
+# --- Tableros de aperturas -------------------------------------------------
+# Nombres oficiales de Lichess (github.com/lichess-org/chess-openings), con
+# caché local. Si no hay red, los tableros salen sin nombre.
+aperturas_lichess <- local({
+  cache <- file.path("datos", "aperturas_lichess.tsv")
+  if (!file.exists(cache)) {
+    url <- "https://raw.githubusercontent.com/lichess-org/chess-openings/master/%s.tsv"
+    t <- tryCatch(
+      map(letters[1:5], ~ read_tsv(sprintf(url, .x), col_types = "ccc")) %>% list_rbind(),
+      error = function(e) NULL
+    )
+    if (!is.null(t)) {
+      dir.create("datos", showWarnings = FALSE)
+      write_tsv(t, cache)
+    }
+  }
+  if (file.exists(cache)) {
+    read_tsv(cache, col_types = "ccc") %>%
+      mutate(san = str_squish(str_remove_all(pgn, "\\d+\\.+")),
+             n_san = str_count(san, " ") + 1L)
+  } else {
+    tibble(eco = character(), name = character(), pgn = character(),
+           san = character(), n_san = integer())
+  }
+})
+nombre_por_san <- aperturas_lichess %>% distinct(san, .keep_all = TRUE) %>%
+  { setNames(.$name, .$san) }
+san_por_nombre <- aperturas_lichess %>% arrange(n_san) %>% distinct(name, .keep_all = TRUE) %>%
+  { setNames(.$san, .$name) }
+
+# Nombre de la apertura más específica que coincide con el inicio de la secuencia
+nombre_apertura <- function(jugadas) {
+  map_chr(jugadas, function(j) {
+    m <- str_split_1(j, " ")
+    for (k in rev(seq_along(m))) {
+      n <- nombre_por_san[paste(m[1:k], collapse = " ")]
+      if (!is.na(n)) return(unname(n))
+    }
+    NA_character_
+  })
+}
+
+# "e4 e5 Nf3 Nc6" -> "1. e4 e5 2. Nf3 Nc6"
+numerar <- function(jugadas) {
+  map_chr(str_split(jugadas, " "), function(m) {
+    i <- seq_along(m)
+    paste0(if_else(i %% 2 == 1, paste0((i + 1) %/% 2, ". "), ""), m, collapse = " ")
+  })
+}
+
+# SVG de cada posición (tablero.py, con python-chess). "" si no se puede.
+tableros_svg <- function(jugadas, orientacion, tam = 220) {
+  vacio <- rep("", length(jugadas))
+  if (length(jugadas) == 0 || is.na(python) || !file.exists("tablero.py")) return(vacio)
+  ent <- tempfile(fileext = ".tsv")
+  sal <- tempfile(fileext = ".json")
+  write_lines(paste(jugadas, orientacion, sep = "\t"), ent)
+  system2(python, c("tablero.py", shQuote(ent), shQuote(sal), tam))
+  if (!file.exists(sal)) return(vacio)
+  as.character(fromJSON(sal))
+}
+
+# Fichas con tablero. df: jugadas, orientacion, titulo, detalle
+mostrar_tableros <- function(df) {
+  if (nrow(df) == 0) return(invisible())
+  svg <- tableros_svg(df$jugadas, df$orientacion)
+  if (all(svg == "")) return(invisible())
+  fichas <- sprintf(
+    '<figure class="ficha">%s<figcaption><strong>%s</strong><br><span class="jug">%s</span><br>%s</figcaption></figure>',
+    svg, df$titulo, numerar(df$jugadas), df$detalle
+  )
+  cat("\n```{=html}\n<div class=\"tableros\">\n", paste(fichas[svg != ""], collapse = "\n"),
+      "\n</div>\n```\n\n", sep = "")
+}
+
 traducir_estado <- c(
   mate = "Jaque mate", resign = "Abandono", outoftime = "Tiempo",
   timeout = "Desconexión", draw = "Tablas", stalemate = "Ahogado",
@@ -730,26 +805,76 @@ if (nrow(por_apertura) == 0) {
   )
   cat("\n\n")
   print(por_apertura %>% rename(Color = color_es, Familia = familia) %>% mostrar())
+
+  # Posición característica de cada familia (la línea base según Lichess; si
+  # no está, tus 4 primeras medias jugadas más repetidas en esa familia).
+  cat("\n\n**Cómo se ve cada apertura** (tablero desde tu lado):\n")
+  base_familia <- partidas %>%
+    filter(!is.na(familia), medias_jugadas >= 4) %>%
+    semi_join(por_apertura, by = c("color_es", "familia")) %>%
+    count(color_es, color, familia, inicio = word(jugadas, 1, 4)) %>%
+    group_by(color_es, color, familia) %>%
+    slice_max(n, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    mutate(jugadas = coalesce(unname(san_por_nombre[familia]), inicio))
+  por_apertura %>%
+    left_join(base_familia %>% select(color_es, familia, color, jugadas),
+              by = c("color_es", "familia")) %>%
+    filter(!is.na(jugadas)) %>%
+    transmute(jugadas, orientacion = color,
+              titulo = paste0(familia, " (", str_to_lower(color_es), ")"),
+              detalle = sprintf("%d partidas · %s de puntos · %s vs. ELO",
+                                n, pct(pct_puntos), pct_signo(sobre_esp))) %>%
+    mostrar_tableros()
 }
 ```
 
 ## Tus primeras jugadas
 
-Las secuencias de las 4 primeras medias jugadas que más se repiten en tus partidas (tus jugadas y las del rival).
+Las secuencias de las 4 primeras medias jugadas que más se repiten en tus partidas (tus jugadas y las del rival), con la posición que queda en el tablero. La casilla resaltada es la última jugada. Notación en inglés: N = caballo, B = alfil, Q = dama, K = rey, R = torre; sin letra = peón.
 
 ```{r}
 #| label: arbol
-partidas %>%
+#| results: asis
+arbol <- partidas %>%
   filter(medias_jugadas >= 4) %>%
   mutate(inicio_partida = word(jugadas, 1, 4)) %>%
-  group_by(Color = color_es, `Primeras jugadas` = inicio_partida) %>%
+  group_by(Color = color_es, color, `Primeras jugadas` = inicio_partida) %>%
   resumir() %>%
   filter(n >= 2) %>%
   group_by(Color) %>%
   slice_max(n, n = 8, with_ties = FALSE) %>%
   ungroup() %>%
-  select(Color, `Primeras jugadas`, n, V, E, D, pct_puntos, sobre_esp) %>%
-  mostrar()
+  mutate(Apertura = coalesce(nombre_apertura(`Primeras jugadas`), ""))
+
+for (col in c("Blancas", "Negras")) {
+  a <- arbol %>% filter(Color == col)
+  if (nrow(a) == 0) next
+  cat("\n### Con ", str_to_lower(col), "\n", sep = "")
+  a %>%
+    transmute(jugadas = `Primeras jugadas`, orientacion = color,
+              titulo = if_else(Apertura == "", "Sin nombre", Apertura),
+              detalle = sprintf("%d partidas · %dV %dE %dD · %s vs. ELO",
+                                n, V, E, D, pct_signo(sobre_esp))) %>%
+    mostrar_tableros()
+}
+
+cat("\n### Tabla\n")
+arbol %>%
+  select(Color, `Primeras jugadas`, Apertura, n, V, E, D, pct_puntos, sobre_esp) %>%
+  mostrar() %>%
+  print()
+```
+
+```{=html}
+<style>
+.tableros { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+            gap: 1rem; margin: 1rem 0 1.5rem; }
+.ficha { margin: 0; text-align: center; }
+.ficha svg { width: 100%; height: auto; max-width: 240px; }
+.ficha figcaption { font-size: 0.85rem; line-height: 1.35; margin-top: 0.3rem; }
+.ficha .jug { font-family: var(--bs-font-monospace, monospace); color: #555; }
+</style>
 ```
 
 # Sesiones y cansancio
