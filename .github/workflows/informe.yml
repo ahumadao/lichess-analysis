@@ -2,7 +2,7 @@ name: Publicar informe
 
 on:
   schedule:
-    - cron: "0 */2 * * *"     # cada 2 horas (UTC)
+    - cron: "17 10 * * *"     # una vez al día, 10:17 UTC (07:17 en Chile); minuto no en punto para evitar la congestión de GitHub
   workflow_dispatch:           # botón "Run workflow" para actualizarlo a mano
   push:
     branches: [main, master]

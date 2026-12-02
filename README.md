@@ -71,7 +71,7 @@ Para las secciones de error se usa el análisis de Lichess cuando existe y el de
 
 ## Publicación automática en GitHub Pages
 
-`.github/workflows/informe.yml` regenera el informe **cada 2 horas** (y en cada push) en GitHub Actions: descarga las partidas, analiza las nuevas con Stockfish y publica el HTML en GitHub Pages, junto con los dos archivos PGN. El análisis de Stockfish se guarda en la caché de Actions para no repetirlo.
+`.github/workflows/informe.yml` regenera el informe **una vez al día** (10:17 UTC, 07:17 en Chile) (y en cada push) en GitHub Actions: descarga las partidas, analiza las nuevas con Stockfish y publica el HTML en GitHub Pages, junto con los dos archivos PGN. El análisis de Stockfish se guarda en la caché de Actions para no repetirlo.
 
 Configuración (una sola vez):
 
