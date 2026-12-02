@@ -41,6 +41,7 @@ min_partidas_apertura <- 5      # mínimo por apertura y color
 pausa_sesion_min      <- 30     # minutos sin jugar que separan una sesión de otra
 apuro_seg             <- 30     # segundos en el reloj que cuentan como "apuro de tiempo"
 ventaja_ganada        <- 300    # centipeones (+3) para considerar una partida "ganada"
+partidas_recientes    <- 60     # "Qué entrenar" usa solo las últimas N partidas
 
 col_yo    <- "#2a9d8f"
 col_rival <- "#9aa5b1"
@@ -378,7 +379,7 @@ nombre_apertura <- function(jugadas) {
 }
 
 # "e4 e5 Nf3 Nc6" -> "1. e4 e5 2. Nf3 Nc6"
-numerar <- function(jugadas) {
+numerar_texto <- function(jugadas) {
   map_chr(str_split(jugadas, " "), function(m) {
     i <- seq_along(m)
     paste0(if_else(i %% 2 == 1, paste0((i + 1) %/% 2, ". "), ""), m, collapse = " ")
@@ -404,7 +405,7 @@ mostrar_tableros <- function(df) {
   if (all(svg == "")) return(invisible())
   fichas <- sprintf(
     '<figure class="ficha">%s<figcaption><strong>%s</strong><br><span class="jug">%s</span><br>%s</figcaption></figure>',
-    svg, df$titulo, numerar(df$jugadas), df$detalle
+    svg, df$titulo, numerar_texto(df$jugadas), df$detalle
   )
   cat("\n```{=html}\n<div class=\"tableros\">\n", paste(fichas[svg != ""], collapse = "\n"),
       "\n</div>\n```\n\n", sep = "")
@@ -566,110 +567,203 @@ kable(elo_actual)
 
 # Qué entrenar
 
-Tus prioridades según los datos, de lo que más puntos cuesta a lo que menos. Se recalculan cada vez que se actualiza el informe.
+```{r}
+#| label: ventana
+ids_recientes <- tail(partidas$id, partidas_recientes)
+ids_antes     <- setdiff(partidas$id, ids_recientes)
+n_recientes   <- length(ids_recientes)
+hay_antes     <- length(ids_antes) >= 40
+```
+
+Tus prioridades según tus **últimas `r n_recientes` partidas** (desde el `r format(min(partidas$inicio[partidas$id %in% ids_recientes]), "%d/%m/%Y")`), ordenadas de lo que más puntos te cuesta a lo que menos. `r if (hay_antes) paste0("Entre paréntesis, el mismo dato en tus ", length(ids_antes), " partidas anteriores, para que veas si estás mejorando.") else ""` Se recalculan cada vez que se actualiza el informe.
 
 ```{r}
 #| label: prioridades
 #| results: asis
-prioridades <- list()
-agregar <- function(titulo, texto, enlaces = character()) {
-  links <- if (length(enlaces)) paste0(" → ", paste0("[", names(enlaces), "](", enlaces, ")", collapse = " · ")) else ""
-  prioridades[[length(prioridades) + 1]] <<- paste0("**", titulo, "** ", texto, links)
-}
 f1 <- function(x) format(round(x, 1), nsmall = 1, decimal.mark = ",")
+plural <- function(n, s = "s") if (n == 1) "" else s
 
-if (n_motor >= 5) {
-  colg <- cuantos("pieza_colgada")
-  if (colg / n_motor >= 0.2) agregar(
-    "Deja de regalar piezas.",
-    sprintf("En %d partidas analizadas dejaste una pieza colgando %d veces (%s por partida; tus rivales, %s). Antes de soltar la pieza, haz el chequeo: *¿qué queda sin defensa y qué capturas, jaques o amenazas tiene mi rival?*",
-            n_motor, colg, f1(colg / n_motor), f1(cuantos("pieza_colgada", "Rival") / n_motor)),
-    c(`Puzzles: pieza colgada` = "https://lichess.org/training/hangingPiece")
-  )
-  mnv <- cuantos("mate_no_visto"); cem <- cuantos("cae_en_mate")
-  if (mnv + cem >= 2) agregar(
-    "Entrena los mates.",
-    sprintf("No viste %d mate%s forzado%s que tenías y permitiste %d mate%s evitable%s. Busca siempre primero los jaques: los tuyos y los de tu rival.",
-            mnv, if (mnv == 1) "" else "s", if (mnv == 1) "" else "s",
-            cem, if (cem == 1) "" else "s", if (cem == 1) "" else "s"),
-    c(`Mate en 1` = "https://lichess.org/training/mateIn1",
-      `Mate en 2` = "https://lichess.org/training/mateIn2")
-  )
-  grat <- cuantos("pieza_gratis")
-  if (grat / n_motor >= 0.15) agregar(
-    "Captura lo que te regalan.",
-    sprintf("%d veces tu rival dejó una pieza sin defensa y no la tomaste. Después de cada jugada del rival pregúntate: *¿qué cambió? ¿quedó algo colgando?*", grat),
-    c(`Puzzles: ventaja material` = "https://lichess.org/training/advantage")
-  )
+# Puntos que se pierden cada 100 partidas por un problema: cuánto peor te va en
+# las partidas donde ocurre que en las que no, por la frecuencia con que ocurre.
+# Es una estimación (las partidas con errores también suelen ser más difíciles).
+costo_dif <- function(puntos, con) {
+  if (sum(con) < 2 || sum(!con) < 2) return(0)
+  max(0, (mean(puntos[!con]) - mean(puntos[con])) * mean(con) * 100)
 }
 
-if (n_derrotas >= 5 && nrow(perdidas_tiempo) / n_derrotas >= 0.2 ||
-    isTRUE(pct_apuro_yo >= 0.35 && pct_apuro_yo > pct_apuro_rival + 0.1)) agregar(
-  "Administra el reloj.",
-  sprintf("Perdiste %d de tus %d derrotas por tiempo y en %s ritmo %s llegaste con menos de %d s en el %s de las partidas (tus rivales, %s). Juega rápido lo que ya conoces de la apertura y guarda el tiempo para el medio juego. Si sigue pasando, prueba un ritmo con incremento (3+2 o 10+5).",
-          nrow(perdidas_tiempo), n_derrotas, "tu", control_principal, apuro_seg,
-          pct(pct_apuro_yo), pct(pct_apuro_rival))
-)
+# Mide cada problema en un grupo de partidas. Devuelve una fila por problema:
+# aplica (¿supera el umbral?), costo (puntos / 100 partidas), valor (el dato que
+# se compara con las partidas anteriores), titulo, texto y enlaces.
+medir <- function(ids) {
+  p  <- partidas %>% filter(id %in% ids)
+  pj <- por_jugada %>% filter(id %in% ids)
+  n  <- nrow(p)
+  filas <- list()
+  agregar <- function(clave, aplica, costo, valor, fmt, titulo, texto, enlaces = character()) {
+    filas[[length(filas) + 1]] <<- tibble(
+      clave, aplica = isTRUE(aplica), costo = coalesce(costo, 0),
+      valor_txt = if (is.na(valor)) NA_character_ else fmt(valor),
+      titulo, texto, enlaces = list(enlaces))
+  }
 
-if (nrow(con_ventaja) >= 4) {
-  conv <- mean(con_ventaja$resultado == "victoria")
-  if (conv < 0.8) agregar(
-    "Remata las partidas ganadas.",
-    sprintf("De las %d partidas en que llegaste a +%d, ganaste solo el %s. Con ventaja: cambia piezas, no te apures, y antes de atacar revisa las amenazas del rival. Mira la tabla *Partidas ganadas que se escaparon*.",
-            nrow(con_ventaja), ventaja_ganada / 100, pct(conv)),
-    c(`Puzzles: rematar` = "https://lichess.org/training/crushing",
-      `Finales básicos` = "https://lichess.org/practice")
-  )
+  # Errores tácticos (análisis de Stockfish local)
+  ids_m <- intersect(p$id, ids_motor)
+  nm    <- length(ids_m)
+  pm    <- p %>% filter(id %in% ids_m)
+  mot   <- pj %>% filter(id %in% ids_m, !is.na(motivo))
+  cnt   <- function(m, q = "Tú") sum(mot$motivo %in% m & mot$quien == q)
+  con   <- function(m) pm$id %in% mot$id[mot$motivo %in% m & mot$quien == "Tú"]
+  por_partida <- function(x) paste(f1(x), "por partida")
+  if (nm >= 5) {
+    colg <- cnt("pieza_colgada")
+    agregar("colgada", colg / nm >= 0.2, costo_dif(pm$puntos, con("pieza_colgada")), colg / nm, por_partida,
+      "Deja de regalar piezas.",
+      sprintf("En %d partidas analizadas dejaste una pieza colgando %d veces (%s por partida; tus rivales, %s). Antes de soltar la pieza, haz el chequeo: *¿qué queda sin defensa y qué capturas, jaques o amenazas tiene mi rival?*",
+              nm, colg, f1(colg / nm), f1(cnt("pieza_colgada", "Rival") / nm)),
+      c(`Puzzles: pieza colgada` = "https://lichess.org/training/hangingPiece"))
+
+    mnv <- cnt("mate_no_visto"); cem <- cnt("cae_en_mate")
+    agregar("mates", mnv + cem >= 2, costo_dif(pm$puntos, con(c("mate_no_visto", "cae_en_mate"))),
+      10 * (mnv + cem) / nm, function(x) paste(f1(x), "cada 10 partidas"),
+      "Entrena los mates.",
+      sprintf("No viste %d mate%s forzado%s que tenías y permitiste %d mate%s evitable%s. Busca siempre primero los jaques: los tuyos y los de tu rival.",
+              mnv, plural(mnv), plural(mnv), cem, plural(cem), plural(cem)),
+      c(`Mate en 1` = "https://lichess.org/training/mateIn1",
+        `Mate en 2` = "https://lichess.org/training/mateIn2"))
+
+    grat <- cnt("pieza_gratis")
+    agregar("gratis", grat / nm >= 0.15, costo_dif(pm$puntos, con("pieza_gratis")), grat / nm, por_partida,
+      "Captura lo que te regalan.",
+      sprintf("%d veces tu rival dejó una pieza sin defensa y no la tomaste. Después de cada jugada del rival pregúntate: *¿qué cambió? ¿quedó algo colgando?*", grat),
+      c(`Puzzles: ventaja material` = "https://lichess.org/training/advantage"))
+  }
+
+  # Reloj (solo el ritmo más jugado)
+  ap <- pj %>% filter(control == control_principal, !is.na(reloj)) %>%
+    group_by(id, quien) %>% summarise(llego = any(reloj < apuro_seg), .groups = "drop")
+  ap_yo <- ap %>% filter(quien == "Tú") %>% left_join(p %>% select(id, puntos), by = "id")
+  if (nrow(ap_yo) >= 10) {
+    yo <- mean(ap_yo$llego); rival <- mean(ap$llego[ap$quien == "Rival"])
+    derrotas <- sum(p$resultado == "derrota")
+    por_tiempo <- sum(p$resultado == "derrota" & p$estado == "outoftime")
+    agregar("reloj", derrotas >= 5 && por_tiempo / derrotas >= 0.2 || isTRUE(yo >= 0.35 && yo > rival + 0.1),
+      costo_dif(ap_yo$puntos, ap_yo$llego), yo, function(x) paste(pct(x), "en apuro"),
+      "Administra el reloj.",
+      sprintf("Perdiste %d de tus %d derrotas por tiempo y en tu ritmo %s llegaste con menos de %d s en el %s de las partidas (tus rivales, %s). Juega rápido lo que ya conoces de la apertura y guarda el tiempo para el medio juego. Si sigue pasando, prueba un ritmo con incremento (3+2 o 10+5).",
+              por_tiempo, derrotas, control_principal, apuro_seg, pct(yo), pct(rival)))
+  }
+
+  ev_p <- pj %>% filter(evaluada)
+  n_ev <- n_distinct(ev_p$id)
+
+  # Convertir ventajas
+  cv <- ev_p %>% filter(!is.na(ev_mia)) %>% group_by(id) %>%
+    summarise(max_v = max(ev_mia), .groups = "drop") %>%
+    filter(max_v >= ventaja_ganada) %>% inner_join(p %>% select(id, resultado, puntos), by = "id")
+  if (nrow(cv) >= 4) {
+    conv <- mean(cv$resultado == "victoria")
+    # costo: puntos que faltan para convertir el 80 % de las partidas con ventaja
+    agregar("rematar", conv < 0.8, 100 * max(0, 0.8 * nrow(cv) - sum(cv$puntos)) / n_ev, conv, function(x) paste(pct(x), "ganadas"),
+      "Remata las partidas ganadas.",
+      sprintf("De las %d partidas en que llegaste a +%d, ganaste solo el %s. Con ventaja: cambia piezas, no te apures, y antes de atacar revisa las amenazas del rival. Mira la tabla *Partidas ganadas que se escaparon*.",
+              nrow(cv), ventaja_ganada / 100, pct(conv)),
+      c(`Puzzles: rematar` = "https://lichess.org/training/crushing",
+        `Finales básicos` = "https://lichess.org/practice"))
+  }
+
+  # Errores graves por partida y cuánto cuesta cada uno
+  mias <- ev_p %>% filter(es_mia)
+  graves_id <- mias %>% group_by(id) %>%
+    summarise(b = sum(juicio == "Blunder", na.rm = TRUE), .groups = "drop") %>%
+    inner_join(p %>% select(id, puntos), by = "id")
+  pts_por_grave <- if (sum(graves_id$b > 0) >= 3 && sum(graves_id$b == 0) >= 3) {
+    max(0, (mean(graves_id$puntos[graves_id$b == 0]) - mean(graves_id$puntos[graves_id$b > 0])) /
+          mean(graves_id$b[graves_id$b > 0]))
+  } else 0
+
+  # Jugadas impulsivas
+  tj <- mias %>% filter(control == control_principal, jugada > 5, !is.na(usado))
+  t_normal <- median(tj$usado[!tj$juicio %in% c("Blunder", "Mistake", "Inaccuracy")])
+  t_grave  <- tj$usado[tj$juicio %in% "Blunder"]
+  if (length(t_grave) >= 5 && !is.na(t_normal)) {
+    rapidos <- tj %>% filter(juicio %in% "Blunder", usado < t_normal)
+    agregar("impulso", median(t_grave) < 0.75 * t_normal,
+      100 * nrow(rapidos) * pts_por_grave / n_distinct(tj$id), median(t_grave) / t_normal,
+      function(x) paste0(pct(x), " del tiempo normal"),
+      "Piensa antes de las jugadas críticas.",
+      sprintf("Tus errores graves los jugaste en %s s (mediana), contra %s s en una jugada normal: fallas cuando juegas por impulso. Antes de capturar, dar jaque o mover una pieza atacada, date 3 segundos extra.",
+              f1(median(t_grave)), f1(t_normal)))
+  }
+
+  # Fase más débil
+  gf <- mias %>% group_by(fase) %>%
+    summarise(jugadas = n(), tasa = 100 * sum(juicio == "Blunder", na.rm = TRUE) / jugadas, .groups = "drop") %>%
+    filter(jugadas >= 50) %>% arrange(desc(tasa))
+  if (nrow(gf) >= 2) {
+    enlace_fase <- c(Apertura = "https://lichess.org/training/opening",
+                     `Medio juego` = "https://lichess.org/training/middlegame",
+                     Final = "https://lichess.org/training/endgame")
+    fase1 <- as.character(gf$fase[1])
+    exceso <- (gf$tasa[1] - gf$tasa[2]) / 100 * gf$jugadas[1] / n_ev   # graves de más por partida
+    agregar("fase", gf$tasa[1] >= 1.3 * gf$tasa[2], 100 * exceso * pts_por_grave, NA, identity,
+      sprintf("Tu fase más débil: %s.", str_to_lower(fase1)),
+      sprintf("Cometes %s errores graves cada 100 jugadas en %s, contra %s en %s.",
+              f1(gf$tasa[1]), str_to_lower(fase1), f1(gf$tasa[2]), str_to_lower(gf$fase[2])),
+      setNames(enlace_fase[fase1], paste("Puzzles:", str_to_lower(fase1))))
+  }
+
+  # Tilt y cansancio
+  sobre <- mean(p$sobre_esp, na.rm = TRUE)
+  despues <- p %>% filter(anterior == "derrota", !is.na(sobre_esp))
+  if (nrow(despues) >= 10) {
+    d <- mean(despues$sobre_esp)
+    agregar("tilt", d < sobre - 0.07, max(0, sobre - d) * nrow(despues) / n * 100, d - sobre,
+      function(x) paste(pct_signo(x), "vs. tu promedio"),
+      "Para después de perder.",
+      sprintf("En la partida siguiente a una derrota (en la misma sesión) rindes %s sobre lo esperado, contra %s en general. Regla: tras 2 derrotas seguidas, termina la sesión.",
+              pct_signo(d), pct_signo(sobre)))
+  }
+  larga <- p %>% filter(n_en_sesion >= 6, !is.na(sobre_esp))
+  if (nrow(larga) >= 10) {
+    l <- mean(larga$sobre_esp)
+    agregar("sesion", l < sobre - 0.07, max(0, sobre - l) * nrow(larga) / n * 100, l - sobre,
+      function(x) paste(pct_signo(x), "vs. tu promedio"),
+      "Haz sesiones más cortas.",
+      sprintf("De la 6.ª partida en adelante en una sesión rindes %s sobre lo esperado, contra %s en general. El cansancio te cuesta puntos.",
+              pct_signo(l), pct_signo(sobre)))
+  }
+
+  # Peor apertura
+  peor <- p %>% filter(!is.na(familia)) %>% group_by(color_es, familia) %>% resumir() %>%
+    filter(n >= min_partidas_apertura) %>% arrange(sobre_esp) %>% slice(1)
+  if (nrow(peor)) agregar("apertura", peor$sobre_esp < -0.10, abs(peor$sobre_esp) * peor$n / n * 100, NA, identity,
+    sprintf("Revisa la %s con %s.", peor$familia, str_to_lower(peor$color_es)),
+    sprintf("Sacas %s bajo lo esperado en %d partidas. Repasa sus ideas principales o cámbiala por algo que entiendas mejor.",
+            pct(abs(peor$sobre_esp)), peor$n),
+    setNames(paste0("https://lichess.org/opening/", str_replace_all(str_remove_all(peor$familia, "[',]"), " ", "_")),
+             "Explorador de aperturas"))
+
+  bind_rows(filas)
 }
 
-lento <- tiempo_juicio %>% select(tipo, n, mediana)
-t_grave  <- lento %>% filter(tipo == "Error grave")
-t_normal <- lento %>% filter(tipo == "Jugada normal")
-if (nrow(t_grave) && nrow(t_normal) && t_grave$n >= 5 && t_grave$mediana < 0.75 * t_normal$mediana) agregar(
-  "Piensa antes de las jugadas críticas.",
-  sprintf("Tus errores graves los jugaste en %s s (mediana), contra %s s en una jugada normal: fallas cuando juegas por impulso. Antes de capturar, dar jaque o mover una pieza atacada, date 3 segundos extra.",
-          f1(t_grave$mediana), f1(t_normal$mediana))
-)
-
-gf <- graves_fase %>% filter(jugadas >= 50) %>% arrange(desc(tasa))
-if (nrow(gf) >= 2 && gf$tasa[1] >= 1.3 * gf$tasa[2]) {
-  enlace_fase <- c(Apertura = "https://lichess.org/training/opening",
-                   `Medio juego` = "https://lichess.org/training/middlegame",
-                   Final = "https://lichess.org/training/endgame")
-  fase1 <- as.character(gf$fase[1])
-  agregar(
-    sprintf("Tu fase más débil: %s.", str_to_lower(fase1)),
-    sprintf("Cometes %s errores graves cada 100 jugadas en %s, contra %s en %s.",
-            f1(gf$tasa[1]), str_to_lower(fase1), f1(gf$tasa[2]), str_to_lower(gf$fase[2])),
-    setNames(enlace_fase[fase1], paste("Puzzles:", str_to_lower(fase1)))
-  )
-}
-
-if (nrow(tras_derrota) >= 10 && mean(tras_derrota$sobre_esp) < sobre_general - 0.07) agregar(
-  "Para después de perder.",
-  sprintf("En la partida siguiente a una derrota (en la misma sesión) rindes %s sobre lo esperado, contra %s en general. Regla: tras 2 derrotas seguidas, termina la sesión.",
-          pct_signo(mean(tras_derrota$sobre_esp)), pct_signo(sobre_general))
-)
-
-if (nrow(sesion_larga) >= 10 && mean(sesion_larga$sobre_esp) < sobre_general - 0.07) agregar(
-  "Haz sesiones más cortas.",
-  sprintf("De la 6.ª partida en adelante en una sesión rindes %s sobre lo esperado, contra %s en general. El cansancio te cuesta puntos.",
-          pct_signo(mean(sesion_larga$sobre_esp)), pct_signo(sobre_general))
-)
-
-peor <- por_apertura %>% filter(sobre_esp < -0.10) %>% slice(1)
-if (nrow(peor)) agregar(
-  sprintf("Revisa la %s con %s.", peor$familia, str_to_lower(peor$color_es)),
-  sprintf("Sacas %s bajo lo esperado en %d partidas. Repasa sus ideas principales o cámbiala por algo que entiendas mejor.",
-          pct(abs(peor$sobre_esp)), peor$n),
-  setNames(paste0("https://lichess.org/opening/", str_replace_all(str_remove_all(peor$familia, "[',]"), " ", "_")),
-           "Explorador de aperturas")
-)
-
-if (length(prioridades) == 0) {
-  cat("_No aparece ninguna debilidad clara con los datos actuales. Sigue jugando y revisa tus partidas perdidas._\n\n")
+prio <- medir(ids_recientes)
+if (hay_antes && nrow(prio)) {
+  prio <- prio %>% left_join(medir(ids_antes) %>% select(clave, antes = valor_txt), by = "clave")
 } else {
-  cat(paste0(seq_along(prioridades), ". ", unlist(prioridades), collapse = "\n"), "\n\n")
+  prio$antes <- rep(NA_character_, nrow(prio))
+}
+prio <- prio %>% filter(aplica) %>% arrange(desc(costo))
+
+if (nrow(prio) == 0) {
+  cat("_No aparece ninguna debilidad clara en tus partidas recientes. Sigue jugando y revisa tus partidas perdidas._\n\n")
+} else {
+  items <- pmap_chr(prio, function(titulo, texto, enlaces, costo, valor_txt, antes, ...) {
+    costo_txt <- if (costo >= 0.5) sprintf(" *Te cuesta unos %s puntos cada 100 partidas.*", f1(costo)) else ""
+    comp <- if (!is.na(antes) && !is.na(valor_txt)) sprintf(" (Ahora: %s; antes: %s.)", valor_txt, antes) else ""
+    links <- if (length(enlaces)) paste0(" → ", paste0("[", names(enlaces), "](", enlaces, ")", collapse = " · ")) else ""
+    paste0("**", titulo, "** ", texto, comp, costo_txt, links)
+  })
+  cat(paste0(seq_along(items), ". ", items, collapse = "\n"), "\n\n")
 }
 cat("Además, revisa con calma las **[partidas para revisar](#partidas-para-revisar)**: el error que más te costó en cada derrota reciente, con enlace directo a la jugada.\n")
 ```
