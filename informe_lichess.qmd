@@ -1416,3 +1416,103 @@ if (nrow(peores) == 0) {
 2. Recién entonces compara con la mejor jugada.
 3. Escribe en una línea la lección ("revisar los jaques del rival antes de mover la dama"). Cuando la misma lección se repite, ya sabes qué entrenar.
 :::
+
+# Tus últimas 10 partidas
+
+Las 10 partidas rated más recientes (ajedrez estándar), en PGN con **los relojes de cada jugada** (`[%clk]`) y **el análisis del motor**: el de Lichess cuando lo pediste allá y, si no, el de Stockfish (profundidad `r motor_profundidad`) que hace este informe, con la evaluación de cada jugada (`[%eval]`) y los signos `?!`, `?` y `??` con la mejor jugada. Abre el PGN de cada fila para copiarlo, o descárgalas todas juntas e impórtalas en un estudio de Lichess.
+
+```{r}
+#| label: ultimas-partidas
+#| results: asis
+n_ultimas <- 10
+
+pgn_por_id <- partidas_raw %>%
+  map(~ tibble(id  = pluck(.x, "id", .default = NA_character_),
+               pgn = str_trim(pluck(.x, "pgn", .default = "")))) %>%
+  list_rbind()
+
+ultimas <- partidas %>%
+  slice_max(inicio, n = n_ultimas, with_ties = FALSE) %>%
+  left_join(pgn_por_id, by = "id") %>%
+  filter(!is.na(pgn), nzchar(pgn)) %>%
+  mutate(analisis = case_when(
+    str_detect(pgn, fixed("%eval")) ~ "Lichess",
+    id %in% motor_sf$id             ~ paste0("Stockfish (prof. ", motor_profundidad, ")"),
+    TRUE                            ~ "Sin análisis"
+  ))
+
+# Anota con Stockfish (anotar.py) las que no traen el análisis de Lichess.
+pgn_anotado <- ultimas$pgn
+if (nrow(ultimas) > 0 && !is.na(python) && nzchar(python) && file.exists("anotar.py")) {
+  ent <- tempfile(fileext = ".pgn")
+  csv <- tempfile(fileext = ".csv")
+  sal <- tempfile(fileext = ".pgn")
+  write_lines(paste0(ultimas$pgn, "\n"), ent)
+  motor_sf %>% filter(id %in% ultimas$id) %>% write_csv(csv, na = "")
+  system2(python, c("anotar.py", shQuote(ent), shQuote(csv), shQuote(sal), motor_profundidad))
+  if (file.exists(sal)) {
+    res <- read_file(sal) %>% str_split_1("\\n\\n(?=\\[Event )") %>% str_trim()
+    if (length(res) == nrow(ultimas)) pgn_anotado <- res
+  }
+}
+ultimas <- ultimas %>%
+  # Las que ya traen el análisis de Lichess quedan tal cual las entrega Lichess.
+  mutate(pgn_final = if_else(analisis == "Lichess", pgn, pgn_anotado),
+         con_reloj = str_detect(pgn_final, fixed("%clk")),
+         con_eval  = str_detect(pgn_final, fixed("%eval")),
+         analisis  = if_else(analisis != "Lichess" & !con_eval, "Sin análisis", analisis))
+
+archivo_ultimas <- file.path("salida", paste0("ultimas_", n_ultimas, "_", str_to_lower(usuario), ".txt"))
+write_lines(paste0(ultimas$pgn_final, "\n"), archivo_ultimas)
+# Resumen de una línea por partida, para revisar la publicación en GitHub Actions
+write_lines(sprintf("%s %s %s reloj=%s", ultimas$id, format(ultimas$inicio, "%Y-%m-%d"),
+                    ultimas$analisis, if_else(ultimas$con_reloj, "sí", "no")),
+            file.path("salida", "ultimas_resumen.log"))
+
+esc <- function(x) {
+  x %>%
+    str_replace_all("&", "&amp;") %>%
+    str_replace_all("<", "&lt;") %>%
+    str_replace_all(">", "&gt;") %>%
+    str_replace_all('"', "&quot;")
+}
+
+if (nrow(ultimas) == 0) {
+  cat("_No hay partidas para mostrar._\n")
+} else {
+  cat(enlace_txt(archivo_ultimas, paste0("Descargar las ", nrow(ultimas), " partidas en PGN")), "\n\n")
+  sin_analisis <- sum(ultimas$analisis == "Sin análisis")
+  if (sin_analisis > 0) {
+    cat("_", sin_analisis, " de estas partidas todavía no tienen análisis del motor: van solo con jugadas y relojes._\n\n", sep = "")
+  }
+
+  filas <- ultimas %>%
+    arrange(desc(inicio)) %>%
+    mutate(
+      marcador = case_when(ganador == "white" ~ "1-0", ganador == "black" ~ "0-1", TRUE ~ "½-½"),
+      res_txt  = paste0(marcador, " · ", str_to_sentence(resultado)),
+      ritmo_txt = paste0(coalesce(control, "—"), " (", str_to_sentence(coalesce(ritmo, "")), ")"),
+      url      = paste0("https://lichess.org/", id, if_else(color == "black", "/black", "")),
+      html = sprintf(
+        paste0('<tr><td>%s</td><td>%s (%s)</td><td>%s (%s)</td><td>%s</td><td>%s</td>',
+               '<td>%s</td><td>%s</td><td><a href="%s" target="_blank">%s</a></td>',
+               '<td><details><summary>Ver PGN</summary>',
+               '<pre style="white-space: pre-wrap; max-height: 24em; overflow: auto; font-size: 0.8em;">%s</pre>',
+               '</details></td></tr>'),
+        format(inicio, "%d/%m/%Y %H:%M"),
+        esc(coalesce(blancas, "(anónimo / IA)")), elo_blancas,
+        esc(coalesce(negras, "(anónimo / IA)")), elo_negras,
+        res_txt, esc(coalesce(apertura, "—")), ritmo_txt, analisis,
+        url, id, esc(pgn_final)
+      )
+    ) %>%
+    pull(html)
+
+  cat("```{=html}\n",
+      '<table class="table table-sm table-striped">\n',
+      "<thead><tr><th>Fecha</th><th>Blancas</th><th>Negras</th><th>Resultado</th>",
+      "<th>Apertura</th><th>Ritmo</th><th>Análisis</th><th>Partida</th><th>PGN</th></tr></thead>\n<tbody>\n",
+      paste(filas, collapse = "\n"),
+      "\n</tbody>\n</table>\n```\n", sep = "")
+}
+```

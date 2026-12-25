@@ -69,6 +69,10 @@ jobs:
           path: datos/motor_*.csv
           key: motor-${{ github.run_id }}
 
+      - name: Resumen de las últimas partidas
+        if: hashFiles('salida/ultimas_resumen.log') != ''
+        run: echo "::notice title=Últimas partidas::$(paste -sd ';' salida/ultimas_resumen.log)"
+
       - name: Preparar sitio
         run: |
           mkdir -p _site
