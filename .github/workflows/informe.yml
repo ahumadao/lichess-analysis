@@ -73,6 +73,14 @@ jobs:
         if: hashFiles('salida/ultimas_resumen.log') != ''
         run: echo "::notice title=Últimas partidas::$(paste -sd ';' salida/ultimas_resumen.log)"
 
+      # Una línea por partida (jugadas, relojes y evaluaciones), para revisarlas en los avisos.
+      - name: Últimas partidas en detalle
+        if: hashFiles('salida/ultimas_10_*.txt') != ''
+        run: |
+          python3 resumen_partidas.py salida/ultimas_10_*.txt | while IFS= read -r l; do
+            echo "::notice title=Partida::${l//%/%25}"
+          done
+
       - name: Preparar sitio
         run: |
           mkdir -p _site
